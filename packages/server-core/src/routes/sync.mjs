@@ -548,7 +548,7 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
           const bpk = classifyQuotaPoolForModel(normMod);
           if (bpk) bypassIncreasedPools.add(bpk);
           else bypassHasUnclassified = true;
-          if (restrictedPatterns.length > 0 && nb.normalizedHour >= todaySyncWin.startMs && matchRestrictedModel(normMod, restrictedPatterns)) {
+          if (restrictedPatterns.length > 0 && nb.normalizedHour >= now - 24 * 3_600_000 && matchRestrictedModel(normMod, restrictedPatterns)) {
             const prevHit = restrictedHitMap.get(normMod) || { model: normMod, steps: 0, tokens: 0, usd: 0 };
             prevHit.steps += deltaSteps;
             prevHit.tokens += deltaTok;

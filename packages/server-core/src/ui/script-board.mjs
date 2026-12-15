@@ -282,6 +282,14 @@ function describeIntegrityEvent(ev) {
       fallbackZh: '该成员在锁定期间仍有新增消费上报，疑似手动禁用了本地 Hook 或通过未安装 Hook 的客户端继续消耗共享额度。',
       fallbackEn: 'Member reported fresh usage while locked; likely disabled local hooks or used an unhooked client.',
     },
+    'model.restricted': {
+      tagZh: '受限模型',
+      tagEn: 'Restricted model',
+      titleZh: '检测到受限高耗模型使用警告',
+      titleEn: 'Restricted high-cost model usage detected',
+      fallbackZh: '该成员新增使用了管理员配置的受限高耗模型（如 Gemini 4 Carbon），已触发看板警告与通知提醒。',
+      fallbackEn: 'Member reported fresh usage of an admin-flagged high-cost model (e.g. Gemini 4 Carbon).',
+    },
   };
   const info = catalog[kind] || {
     tagZh: kind || '风险提示',

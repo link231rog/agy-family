@@ -245,3 +245,81 @@ test('end-to-end: restricted carbon model warning, 6-day pacing email alert (no 
   const ov = await ovRes.json();
   assert.ok(ov.integrityEvents.some((ev) => ev.kind === 'model.restricted'));
 });
+
+test('pre-launch regressions: env emailApiKey survives empty DB clear, and overnight carbon sync within 24h still alerts', async () => {
+  const db = createSqliteAdapter(':memory:');
+  const sentEmails = [];
+  const mockFetch = async (url, init = {}) => {
+    sentEmails.push({ url: String(url), headers: init.headers || {}, body: JSON.parse(String(init.body || '{}')) });
+    return new Response(JSON.stringify({ id: 'em_reg_1' }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+  const adminKey = 'adm_policy_reg_key_0123456789abcdef';
+  const app = createApp({
+    db,
+    adminKey,
+    envDefaults: { emailApiKey: 're_worker_secret_key' },
+    fetchFn: mockFetch,
+    autoMigrate: true,
+  });
+  const req = (path, { method = 'GET', headers = {}, body } = {}) =>
+    app(
+      new Request(`https://board.example.com${path}`, {
+        method,
+        headers: { ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...headers },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      }),
+    );
+  const adminHeaders = { 'X-Admin-Key': adminKey };
+
+  // Clearing DB emailApiKey must still fall back to Worker Secret envDefaults.emailApiKey
+  const patchRes = await req('/api/admin/settings', {
+    method: 'PATCH',
+    headers: adminHeaders,
+    body: {
+      clearEmailApiKey: true,
+      emailAlertEnabled: true,
+      emailProvider: 'resend',
+      emailFrom: 'onboarding@resend.dev',
+      emailTo: 'owner@example.com',
+      restrictedModels: ['carbon'],
+      restrictedModelAction: 'warn',
+    },
+  });
+  assert.equal(patchRes.status, 200);
+  const patched = await patchRes.json();
+  assert.equal(patched.settings.emailApiKeyConfigured, true);
+
+  const createRes = await req('/api/admin/members', {
+    method: 'POST',
+    headers: adminHeaders,
+    body: { name: 'Bob', email: 'bob@example.com' },
+  });
+  const { token } = await createRes.json();
+
+  // Sync a bucket from 3 hours ago (could fall in previous calendar day around midnight)
+  const threeHoursAgo = Math.floor((Date.now() - 3 * 3_600_000) / 3_600_000) * 3_600_000;
+  const syncRes = await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` },
+    body: {
+      deviceId: 'dev_bob_01',
+      clientVersion: '0.7.10',
+      buckets: [
+        {
+          hourMs: threeHoursAgo,
+          source: 'cli',
+          model: 'gemini-4-carbon',
+          inputTokens: 100_000,
+          outputTokens: 50_000,
+          cacheReadTokens: 0,
+          steps: 3,
+          estUsd: 2,
+        },
+      ],
+    },
+  });
+  assert.equal(syncRes.status, 200);
+  assert.equal(sentEmails.length, 1);
+  assert.equal(sentEmails[0].headers.Authorization, 'Bearer re_worker_secret_key');
+  assert.ok(String(sentEmails[0].body.subject || '').includes('受限模型'));
+});

@@ -205,11 +205,16 @@ export async function loadSettings(db, envDefaults = {}) {
   const merged = { ...DEFAULT_SETTINGS, ...envDefaults };
   for (const row of rows || []) {
     if (!row || !row.key || INTERNAL_SETTING_KEYS.has(row.key)) continue;
+    let parsedVal;
     try {
-      merged[row.key] = JSON.parse(row.value);
+      parsedVal = JSON.parse(row.value);
     } catch {
-      merged[row.key] = row.value;
+      parsedVal = row.value;
     }
+    if ((row.key === 'emailApiKey' || row.key === 'deployHookToken') && !String(parsedVal || '').trim() && envDefaults?.[row.key]) {
+      continue;
+    }
+    merged[row.key] = parsedVal;
   }
   merged.syncIntervalSeconds = clampSyncIntervalSeconds(merged.syncIntervalSeconds);
   return merged;

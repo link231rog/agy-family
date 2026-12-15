@@ -1252,6 +1252,20 @@ document.getElementById('clearDeployHookTokenBtn')?.addEventListener('click', ()
   const btn = document.getElementById('clearDeployHookTokenBtn');
   if (btn) btn.style.display = 'none';
 });
+document.getElementById('clearEmailApiKeyBtn')?.addEventListener('click', () => {
+  pendingClearEmailApiKey = true;
+  const inp = document.getElementById('setEmailApiKey');
+  if (inp) {
+    inp.value = '';
+    inp.placeholder = lang === 'zh' ? '将在点击“保存邮箱设置”后清除已存 Key' : 'Will clear saved key on Save';
+  }
+  const btn = document.getElementById('clearEmailApiKeyBtn');
+  if (btn) btn.style.display = 'none';
+});
+document.getElementById('setEmailProvider')?.addEventListener('change', (e) => {
+  const row = document.getElementById('emailCustomEndpointRow');
+  if (row) row.style.display = e.target.value === 'custom' ? 'block' : 'none';
+});
 document.getElementById('closeGuide').addEventListener('click', () => {
   document.getElementById('guideOverlay').classList.remove('open');
   syncModalScrollLock();
@@ -1413,6 +1427,21 @@ document.getElementById('saveSettingsBtn').addEventListener('click', async () =>
             ...(document.getElementById('setUnlimitedGemini')?.checked ? ['gemini'] : []),
             ...(document.getElementById('setUnlimitedClaude')?.checked ? ['thirdParty'] : []),
           ],
+          pacingEnabled: Boolean(document.getElementById('setPacingEnabled')?.checked),
+          pacingDays: Number(document.getElementById('setPacingDays')?.value || 6),
+          pacingAlertEnabled: Boolean(document.getElementById('setPacingAlertEnabled')?.checked),
+          freeWindowEnabled: Boolean(document.getElementById('setFreeWindowEnabled')?.checked),
+          freeWindowDays: Array.from(document.querySelectorAll('.free-day-chk:checked')).map((c) => Number(c.value)),
+          freeWindowUntilWeekday:
+            document.getElementById('setFreeWindowUntilWeekday')?.value === 'none'
+              ? null
+              : Number(document.getElementById('setFreeWindowUntilWeekday')?.value ?? 0),
+          freeWindowUntilHour: Number(document.getElementById('setFreeWindowUntilHour')?.value ?? 9),
+          restrictedModelAction: document.getElementById('setRestrictedModelAction')?.value || 'warn',
+          restrictedModels: (document.getElementById('setRestrictedModels')?.value || '')
+            .split(/[\\n,;，、]+/)
+            .map((s) => s.trim())
+            .filter(Boolean),
           defaultDailyCapUsd: 0,
           defaultWeeklyCapUsd: 0,
           defaultCycleCapUsd: 0,
@@ -1523,6 +1552,71 @@ document.getElementById('testWebhookBtn').addEventListener('click', async () => 
         msg.textContent = res.sent ? (lang === 'zh' ? '测试通知已发送' : 'Test alert sent') : (res.error || res.reason || 'Failed');
       }
       if (res.sent) showToast(lang === 'zh' ? '测试通知已发送' : 'Test alert sent');
+    } catch (e) {
+      if (msg) {
+        msg.style.color = 'var(--danger)';
+        msg.textContent = e.message;
+      }
+    }
+  });
+});
+
+document.getElementById('saveEmailBtn')?.addEventListener('click', async () => {
+  const btn = document.getElementById('saveEmailBtn');
+  const msg = document.getElementById('emailMsg');
+  await withBtnLoading(btn, async () => {
+    try {
+      const saveRes = await adminReq('/api/admin/settings', {
+        method: 'PATCH',
+        body: JSON.stringify({
+          emailAlertEnabled: Boolean(document.getElementById('setEmailAlertEnabled')?.checked),
+          emailProvider: document.getElementById('setEmailProvider')?.value || 'resend',
+          emailFrom: (document.getElementById('setEmailFrom')?.value || '').trim(),
+          emailTo: (document.getElementById('setEmailTo')?.value || '').trim(),
+          emailCustomEndpoint: (document.getElementById('setEmailCustomEndpoint')?.value || '').trim(),
+          emailNotifyMember: Boolean(document.getElementById('setEmailNotifyMember')?.checked),
+          ...(pendingClearEmailApiKey
+            ? { clearEmailApiKey: true }
+            : (document.getElementById('setEmailApiKey')?.value || '').trim()
+              ? { emailApiKey: document.getElementById('setEmailApiKey').value.trim() }
+              : {}),
+        }),
+      });
+      pendingClearEmailApiKey = false;
+      const emKeyInput = document.getElementById('setEmailApiKey');
+      if (emKeyInput) {
+        emKeyInput.value = '';
+        emKeyInput.placeholder = saveRes?.settings?.emailApiKeyConfigured
+          ? (lang === 'zh' ? '已保存 API Key（留空保持不变，填新值可覆盖）' : 'API Key saved (leave blank to keep)')
+          : 're_...（也可通过 wrangler secret put EMAIL_API_KEY 注入）';
+      }
+      const emClrBtn = document.getElementById('clearEmailApiKeyBtn');
+      if (emClrBtn) emClrBtn.style.display = saveRes?.settings?.emailApiKeyConfigured ? 'inline-flex' : 'none';
+      if (msg) {
+        msg.style.color = 'var(--good)';
+        msg.textContent = lang === 'zh' ? '已保存' : 'Saved';
+      }
+      showToast(lang === 'zh' ? '邮箱提醒设置已保存' : 'Email alert settings saved');
+    } catch (e) {
+      if (msg) {
+        msg.style.color = 'var(--danger)';
+        msg.textContent = e.message;
+      }
+    }
+  });
+});
+
+document.getElementById('testEmailBtn')?.addEventListener('click', async () => {
+  const btn = document.getElementById('testEmailBtn');
+  const msg = document.getElementById('emailMsg');
+  await withBtnLoading(btn, async () => {
+    try {
+      const res = await adminReq('/api/admin/email-test', { method: 'POST' });
+      if (msg) {
+        msg.style.color = res.sent ? 'var(--good)' : 'var(--danger)';
+        msg.textContent = res.sent ? (lang === 'zh' ? '测试邮件已发送' : 'Test email sent') : (res.error || res.reason || 'Failed');
+      }
+      if (res.sent) showToast(lang === 'zh' ? '测试邮件已发送' : 'Test email sent');
     } catch (e) {
       if (msg) {
         msg.style.color = 'var(--danger)';

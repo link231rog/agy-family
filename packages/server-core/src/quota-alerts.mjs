@@ -4,6 +4,12 @@
 import { normalizeModelName } from '../../core/src/protobuf.mjs';
 import { randomId } from './crypto.mjs';
 import {
+  evaluateFreeWindow,
+  matchRestrictedModel,
+  normalizeRestrictedModelAction,
+  normalizeRestrictedModels,
+} from './policy.mjs';
+import {
   evaluateSoloRateSamples,
   SOLO_MAX_BASELINE_AGE_MS,
   SOLO_MAX_DROP_PCT,
@@ -1039,6 +1045,109 @@ export async function maybeAlertMemberQuotaThresholds({
       message: `${tm.name} ${alertPrefix}${modeLabel}${autoLockedSuffix}`,
       settings,
       payload: { memberName: tm.name, quotaMode: todayBoard.summary.quotaMode, ...tm },
+      now,
+      fetchFn,
+    });
+  }
+}
+
+export async function maybeAlertDailyPacing({
+  db,
+  todayBoard,
+  targetMembers,
+  memberEmailById = null,
+  settings,
+  dateKey,
+  now,
+  fetchFn,
+}) {
+  if (settings?.pacingEnabled === false || settings?.pacingAlertEnabled !== true) return;
+  const freeWindow = evaluateFreeWindow(settings, now);
+  if (freeWindow.active) return;
+
+  for (const tm of targetMembers || []) {
+    const pacing = tm?.dailyPacing;
+    if (!pacing || !pacing.enabled || pacing.status !== 'over') continue;
+    if (pacing.provisional) continue;
+    const poolSuffix = pacing.poolKey || pacing.mode || 'all';
+    const poolLabel =
+      pacing.poolKey === 'thirdParty'
+        ? 'Claude 池'
+        : pacing.poolKey === 'gemini'
+          ? 'Gemini 池'
+          : '配额';
+    const detail =
+      pacing.mode === 'usd' && pacing.dailyTargetUsd != null
+        ? `今日已用 $${pacing.todayUsd.toFixed(2)}，高于 ${pacing.days} 天日均目标 $${pacing.dailyTargetUsd.toFixed(2)}（达日均 ${pacing.ratioPct}%）`
+        : `今日消耗占总池 ${pacing.todayPct}%，高于 ${pacing.days} 天日均目标 ${pacing.dailyTargetPct}%（超出 +${pacing.deltaPct}% / 达日均 ${pacing.ratioPct}%）`;
+    await sendDedupedAlert({
+      db,
+      alertKey: `pacing:today:${tm.id}:${poolSuffix}:${dateKey}`,
+      kind: 'pacing.today.over',
+      title: `[${settings.boardTitle}] 成员今日消耗高于 ${pacing.days} 天日均（仅提醒）`,
+      message: `${tm.name} 今日 ${poolLabel}${detail}。当前策略为日均配速仅提醒，不拦截使用。`,
+      settings,
+      payload: {
+        memberId: tm.id,
+        memberName: tm.name,
+        memberEmail: memberEmailById?.get?.(tm.id) || '',
+        pacing,
+      },
+      now,
+      fetchFn,
+    });
+  }
+}
+
+export async function maybeAlertRestrictedModels({
+  db,
+  member,
+  deviceId,
+  restrictedHits,
+  settings,
+  dateKey,
+  now,
+  fetchFn,
+}) {
+  if (!member || !Array.isArray(restrictedHits) || restrictedHits.length === 0) return;
+  if (normalizeRestrictedModelAction(settings?.restrictedModelAction) === 'off') return;
+  const patterns = normalizeRestrictedModels(settings?.restrictedModels);
+  if (patterns.length === 0) return;
+
+  for (const hit of restrictedHits) {
+    const matched = matchRestrictedModel(hit.model, patterns);
+    if (!matched) continue;
+    const normModel = normalizeModelName(hit.model);
+    const modelSlug = normModel.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'model';
+    const alertKey = `model:restricted:${member.id}:${modelSlug}:${dateKey}`;
+    const summary = `${member.name} 的设备 #${String(deviceId || '').slice(-4)} 使用了受限高耗模型 ${normModel}（命中规则 "${matched}"，新增 +${hit.steps} 轮 / +$${roundUsd(hit.usd).toFixed(2)}）。`;
+    const recentEvt = await db.get(
+      `SELECT id FROM integrity_events WHERE member_id = ? AND kind = 'model.restricted' AND summary LIKE ? AND detected_at >= ? LIMIT 1`,
+      [member.id, `%${normModel}%`, now - 6 * 3_600_000],
+    );
+    if (!recentEvt) {
+      await db.run(
+        'INSERT INTO integrity_events (id, member_id, member_name, device_id, kind, severity, summary, detected_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        [randomId('int'), member.id, member.name, deviceId, 'model.restricted', 'warn', summary.slice(0, 400), now],
+      );
+    }
+    await sendDedupedAlert({
+      db,
+      alertKey,
+      kind: 'model.restricted',
+      title: `[${settings.boardTitle}] 检测到受限模型使用警告：${normModel}`,
+      message: summary,
+      settings,
+      payload: {
+        memberId: member.id,
+        memberName: member.name,
+        memberEmail: member.email_address || '',
+        deviceId,
+        model: normModel,
+        matchedPattern: matched,
+        addedSteps: hit.steps,
+        addedUsd: roundUsd(hit.usd),
+      },
       now,
       fetchFn,
     });

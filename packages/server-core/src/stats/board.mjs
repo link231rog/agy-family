@@ -5,6 +5,14 @@ import { normalizeModelName } from '../../../core/src/protobuf.mjs';
 import { normalizeUsageSource, USAGE_SOURCES } from '../../../core/src/usage-sources.mjs';
 import { safeVersion } from '../../../core/src/version-recovery.mjs';
 import { resolveEffectiveMinClientVersion } from '../http-utils.mjs';
+import {
+  evaluateDailyPacing,
+  evaluateFreeWindow,
+  matchRestrictedModel,
+  normalizePacingDays,
+  normalizeRestrictedModelAction,
+  normalizeRestrictedModels,
+} from '../policy.mjs';
 import { compareSemverStr } from '../quota-alerts.mjs';
 import { MAX_FAMILY_MEMBERS } from '../schema.mjs';
 import { deviceCoverageSql } from '../usage-coverage.mjs';
@@ -23,6 +31,7 @@ import {
   roundUsd,
 } from './pricing-format.mjs';
 import {
+  classifyQuotaPoolForModel,
   computeSubscriptionQuotaAllocation,
   evaluateQuotaProgress,
   loadAllSubscriptionQuotas,
@@ -208,6 +217,15 @@ export async function buildBoardPayload(
     [queryStart, queryEnd],
   );
 
+  const freeWindow = evaluateFreeWindow(settings, now);
+  const todayWin = getPeriodWindow('today', {
+    now,
+    timezoneOffsetMin: settings.timezoneOffsetMin,
+    cycleResetDay: settings.cycleResetDay,
+  });
+  const restrictedAction = normalizeRestrictedModelAction(settings.restrictedModelAction);
+  const restrictedPatterns = restrictedAction === 'off' ? [] : normalizeRestrictedModels(settings.restrictedModels);
+
   const byMember = new Map();
   for (const m of membersRaw || []) {
     byMember.set(m.id, {
@@ -215,6 +233,8 @@ export async function buildBoardPayload(
       name: m.name,
       color: m.color || '#2383e2',
       usedUsd: 0,
+      todayUsd: 0,
+      todayPoolUsd: { gemini: 0, thirdParty: 0 },
       inputUsd: 0,
       outputUsd: 0,
       cacheReadUsd: 0,
@@ -227,6 +247,7 @@ export async function buildBoardPayload(
       steps: 0,
       devices: new Set(),
       models: new Map(),
+      restrictedModels: new Map(),
       sources: emptySourceTotals(),
       lastSeenAt: m.last_seen_at || null,
       lastClientKind: m.last_client_kind || null,
@@ -311,8 +332,9 @@ export async function buildBoardPayload(
     const inTrend = b.bucket_hour_ms >= trendStartMs && b.bucket_hour_ms <= trendEndMs;
     const inCycle = b.bucket_hour_ms >= cycleInfo.cycleStartMs;
     const inPrev = b.bucket_hour_ms >= prevStartMs && b.bucket_hour_ms <= prevEndMs;
+    const inToday = b.bucket_hour_ms >= todayWin.startMs && b.bucket_hour_ms <= todayWin.endMs;
     const inWin = b.bucket_hour_ms >= win.startMs && b.bucket_hour_ms <= win.endMs;
-    if (!inHourly && !inTrend && !inCycle && !inPrev && !inWin) continue;
+    if (!inHourly && !inTrend && !inCycle && !inPrev && !inToday && !inWin) continue;
 
     const inp = Number(b.input_tokens) || 0;
     const out = Number(b.output_tokens) || 0;
@@ -356,6 +378,14 @@ export async function buildBoardPayload(
       prevTotalTokens += tok;
     }
 
+    if (inToday && memberObj) {
+      memberObj.todayUsd += usd;
+      const tPool = classifyQuotaPoolForModel(modName);
+      if (tPool === 'gemini' || tPool === 'thirdParty') {
+        memberObj.todayPoolUsd[tPool] += usd;
+      }
+    }
+
     if (b.bucket_hour_ms < win.startMs || b.bucket_hour_ms > win.endMs) continue;
 
     if (!memberObj) continue;
@@ -376,6 +406,22 @@ export async function buildBoardPayload(
     sourceTotals[src + 'Usd'] += usd;
 
     memberObj.models.set(modName, roundUsd((memberObj.models.get(modName) || 0) + usd));
+    if (restrictedPatterns.length > 0 && (usd > 0 || steps > 0 || tok > 0)) {
+      const hitPat = matchRestrictedModel(modName, restrictedPatterns);
+      if (hitPat) {
+        const prevRm = memberObj.restrictedModels.get(modName) || {
+          model: modName,
+          pattern: hitPat,
+          usd: 0,
+          steps: 0,
+          tokens: 0,
+        };
+        prevRm.usd = roundUsd(prevRm.usd + usd);
+        prevRm.steps += steps;
+        prevRm.tokens += tok;
+        memberObj.restrictedModels.set(modName, prevRm);
+      }
+    }
     const gm = globalModels.get(modName) || {
       model: modName,
       usd: 0,
@@ -544,6 +590,20 @@ export async function buildBoardPayload(
       }))
       .sort((a, b) => b.usd - a.usd)
       .slice(0, 4);
+    const restrictedModelUsage = Array.from(agg.restrictedModels.values()).sort((a, b) => b.usd - a.usd);
+    const dailyPacing = evaluateDailyPacing({
+      settings,
+      quotaMode,
+      quotaPct: effectiveQuotaPct,
+      todayUsd: agg.todayUsd,
+      todayUsdByPool: agg.todayPoolUsd,
+      subscriptionUsage: subMember ? { gemini: subMember.gemini, thirdParty: subMember.thirdParty } : null,
+      poolTotalCredits,
+      creditsPerUsd,
+      weeklyCapUsd: raw.weekly_cap_usd,
+      cycleCapUsd: raw.cycle_cap_usd,
+      freeWindowActive: freeWindow.active,
+    });
 
     const knownDev = knownDevicesByMember.get(raw.id) || null;
     const mergedDeviceIds = new Set(agg.devices);
@@ -608,6 +668,8 @@ export async function buildBoardPayload(
       lastCity: maskPublicIp ? '' : (latestDev?.last_city || ''),
       sources: sourceBreakdown(agg.sources),
       topModels,
+      restrictedModelUsage,
+      dailyPacing,
       lastSeenAt: agg.lastSeenAt,
       lastClientKind: agg.lastClientKind || latestDev?.client_kind || null,
       lastClientVersion: agg.lastClientVersion || latestDev?.client_version || null,
@@ -762,6 +824,12 @@ export async function buildBoardPayload(
             ? 'pinned'
             : 'off',
       overQuotaAction: normalizeOverQuotaAction(settings.overQuotaAction),
+      pacingEnabled: settings.pacingEnabled !== false,
+      pacingDays: normalizePacingDays(settings.pacingDays, 6),
+      pacingAlertEnabled: settings.pacingAlertEnabled === true,
+      freeWindow,
+      restrictedModels: restrictedPatterns,
+      restrictedModelAction: restrictedAction,
     },
     cycleInfo: {
       ...cycleInfo,
@@ -798,6 +866,12 @@ export async function buildBoardPayload(
       lockedCount: members.filter((m) => m.lock?.locked).length,
       deferredLockCount: members.filter((m) => !m.lock?.locked && m.lock?.deferred).length,
       overQuotaAction: normalizeOverQuotaAction(settings.overQuotaAction),
+      freeWindowActive: freeWindow.active,
+      freeWindowLabel: freeWindow.labelZh,
+      freeWindowUntilMs: freeWindow.untilMs,
+      pacingDays: normalizePacingDays(settings.pacingDays, 6),
+      pacingOverCount: members.filter((m) => m.dailyPacing?.enabled && m.dailyPacing.status === 'over').length,
+      restrictedModelMemberCount: members.filter((m) => (m.restrictedModelUsage || []).length > 0).length,
       pendingQuotaCount,
       warnCapCount,
       overCapCount,

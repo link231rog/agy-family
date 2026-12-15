@@ -640,7 +640,7 @@ export async function deployToCloudflare({
     stageWorkerWorkspace({ packageRoot, stageDir, wranglerConfig });
 
     log('3/5 Applying D1 database migrations...');
-    const migRes = execFn(['d1', 'migrations', 'apply', 'DB', '--remote', '--force'], { cwd: stageDir });
+    const migRes = execFn(['d1', 'migrations', 'apply', 'DB', '--remote'], { cwd: stageDir });
     if (migRes.status !== 0) {
       const detail = `${migRes.stdout}\n${migRes.stderr}`.trim().slice(0, 500);
       throw new Error(`D1 migration failed: ${detail}`);

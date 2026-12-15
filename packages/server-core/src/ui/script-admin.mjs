@@ -115,6 +115,32 @@ async function loadAdmin() {
   if (ugChk) ugChk.checked = unlimitedPools.includes('gemini');
   const ucChk = document.getElementById('setUnlimitedClaude');
   if (ucChk) ucChk.checked = unlimitedPools.includes('thirdParty');
+  const paceEn = document.getElementById('setPacingEnabled');
+  if (paceEn) paceEn.checked = data.settings.pacingEnabled !== false;
+  const paceDaysEl = document.getElementById('setPacingDays');
+  if (paceDaysEl) paceDaysEl.value = data.settings.pacingDays ?? 6;
+  const paceAlertEl = document.getElementById('setPacingAlertEnabled');
+  if (paceAlertEl) paceAlertEl.checked = data.settings.pacingAlertEnabled === true;
+  const fwEn = document.getElementById('setFreeWindowEnabled');
+  if (fwEn) fwEn.checked = data.settings.freeWindowEnabled === true;
+  const fwDays = Array.isArray(data.settings.freeWindowDays) ? data.settings.freeWindowDays.map(Number) : [6];
+  document.querySelectorAll('.free-day-chk').forEach((chk) => {
+    chk.checked = fwDays.includes(Number(chk.value));
+  });
+  const fwUntilDay = document.getElementById('setFreeWindowUntilWeekday');
+  if (fwUntilDay) {
+    fwUntilDay.value = data.settings.freeWindowUntilWeekday === null || data.settings.freeWindowUntilWeekday === undefined
+      ? 'none'
+      : String(data.settings.freeWindowUntilWeekday);
+  }
+  const fwUntilHr = document.getElementById('setFreeWindowUntilHour');
+  if (fwUntilHr) fwUntilHr.value = data.settings.freeWindowUntilHour ?? 9;
+  const rmAct = document.getElementById('setRestrictedModelAction');
+  if (rmAct) rmAct.value = data.settings.restrictedModelAction === 'off' ? 'off' : 'warn';
+  const rmInput = document.getElementById('setRestrictedModels');
+  if (rmInput) {
+    rmInput.value = Array.isArray(data.settings.restrictedModels) ? data.settings.restrictedModels.join(', ') : '';
+  }
   if (typeof syncRulesControlsUi === 'function') syncRulesControlsUi();
   const settingsMsgEl = document.getElementById('settingsMsg');
   if (settingsMsgEl) settingsMsgEl.textContent = '';
@@ -156,6 +182,30 @@ async function loadAdmin() {
   }
   document.getElementById('setWebhookType').value = data.settings.webhookType || 'auto';
   document.getElementById('setWebhookUrl').value = data.settings.webhookUrl || '';
+  const emEn = document.getElementById('setEmailAlertEnabled');
+  if (emEn) emEn.checked = data.settings.emailAlertEnabled === true;
+  const emProv = document.getElementById('setEmailProvider');
+  if (emProv) emProv.value = data.settings.emailProvider || 'resend';
+  const emFrom = document.getElementById('setEmailFrom');
+  if (emFrom) emFrom.value = data.settings.emailFrom || 'onboarding@resend.dev';
+  const emTo = document.getElementById('setEmailTo');
+  if (emTo) emTo.value = data.settings.emailTo || '';
+  const emCustom = document.getElementById('setEmailCustomEndpoint');
+  if (emCustom) emCustom.value = data.settings.emailCustomEndpoint || '';
+  const emCustomRow = document.getElementById('emailCustomEndpointRow');
+  if (emCustomRow) emCustomRow.style.display = (data.settings.emailProvider || 'resend') === 'custom' ? 'block' : 'none';
+  const emNotifyMem = document.getElementById('setEmailNotifyMember');
+  if (emNotifyMem) emNotifyMem.checked = data.settings.emailNotifyMember === true;
+  pendingClearEmailApiKey = false;
+  const emKeyInput = document.getElementById('setEmailApiKey');
+  if (emKeyInput) {
+    emKeyInput.value = '';
+    emKeyInput.placeholder = data.settings.emailApiKeyConfigured
+      ? (lang === 'zh' ? '已保存 API Key（留空保持不变，填新值可覆盖）' : 'API Key saved (leave blank to keep)')
+      : 're_...（也可通过 wrangler secret put EMAIL_API_KEY 注入）';
+  }
+  const emClrBtn = document.getElementById('clearEmailApiKeyBtn');
+  if (emClrBtn) emClrBtn.style.display = data.settings.emailApiKeyConfigured ? 'inline-flex' : 'none';
   const pc = data.settings.pricingCache;
   const pcEl = document.getElementById('pricingCacheStatus');
   if (pcEl) {

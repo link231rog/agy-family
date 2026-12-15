@@ -313,6 +313,165 @@ export async function dispatchWebhook({
   }
 }
 
+const EMAIL_ADDRESS_RE = /^[^\s@<>(),;:"'\\]+@[^\s@<>(),;:"'\\]+\.[^\s@<>(),;:"'\\]{2,}$/;
+const RESEND_EMAIL_ENDPOINT = 'https://api.resend.com/emails';
+const BREVO_EMAIL_ENDPOINT = 'https://api.brevo.com/v3/smtp/email';
+
+export function validateEmailAddress(raw) {
+  const clean = String(raw || '').trim();
+  if (!clean || clean.length > 254 || /[\r\n]/.test(clean)) return '';
+  return EMAIL_ADDRESS_RE.test(clean) ? clean : '';
+}
+
+export function parseEmailList(raw) {
+  const items = Array.isArray(raw) ? raw : String(raw || '').split(/[\n,;，；\s]+/);
+  const out = [];
+  const seen = new Set();
+  for (const item of items) {
+    const valid = validateEmailAddress(item);
+    if (!valid) continue;
+    const key = valid.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(valid);
+    if (out.length >= 10) break;
+  }
+  return out;
+}
+
+export function normalizeEmailProvider(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  if (s === 'brevo' || s === 'custom') return s;
+  return 'resend';
+}
+
+export function isEmailAlertConfigured(settings = {}) {
+  if (settings?.emailAlertEnabled !== true) return false;
+  const provider = normalizeEmailProvider(settings.emailProvider);
+  const toList = parseEmailList(settings.emailTo);
+  if (toList.length === 0) return false;
+  if (provider === 'custom') {
+    const check = validateWebhookUrl(settings.emailCustomEndpoint);
+    return Boolean(check.ok && check.url);
+  }
+  return Boolean(String(settings.emailApiKey || '').trim() && validateEmailAddress(settings.emailFrom));
+}
+
+function escapeEmailHtml(s) {
+  return String(s || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function buildAlertEmailHtml({ title, message }) {
+  const lines = String(message || '')
+    .split('\n')
+    .map((line) => `<p style="margin:0 0 10px;line-height:1.6;color:#1f2328;">${escapeEmailHtml(line)}</p>`)
+    .join('');
+  return (
+    '<div style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif;max-width:600px;margin:0 auto;padding:20px;background:#ffffff;border:1px solid #e5e7eb;border-radius:10px;">' +
+    `<h2 style="margin:0 0 14px;font-size:16px;color:#111827;">${escapeEmailHtml(title)}</h2>` +
+    lines +
+    '<hr style="border:none;border-top:1px solid #eef0f2;margin:16px 0;" />' +
+    '<p style="margin:0;font-size:12px;color:#6b7280;">Sent by agy-family alert engine</p>' +
+    '</div>'
+  );
+}
+
+export async function dispatchEmailAlert({
+  provider = 'resend',
+  apiKey = '',
+  from = '',
+  to = [],
+  customEndpoint = '',
+  title,
+  message,
+  payload = {},
+  fetchFn = globalThis.fetch,
+  timeoutMs = 8_000,
+}) {
+  const resolvedProvider = normalizeEmailProvider(provider);
+  const recipients = parseEmailList(to);
+  if (recipients.length === 0) {
+    return { sent: false, provider: resolvedProvider, reason: 'no_email_recipients', error: '请至少填写一个有效的收件人邮箱。' };
+  }
+  const cleanFrom = validateEmailAddress(from) || (resolvedProvider === 'resend' ? 'onboarding@resend.dev' : '');
+  const cleanKey = String(apiKey || '').trim();
+  let endpoint = RESEND_EMAIL_ENDPOINT;
+  const headers = { 'Content-Type': 'application/json' };
+  let body;
+  const cleanSubject = String(title || '[agy-family] 通知').replace(/[\r\n]+/g, ' ').slice(0, 180);
+  const cleanText = String(message || '');
+  const html = buildAlertEmailHtml({ title: cleanSubject, message: cleanText });
+
+  if (resolvedProvider === 'resend') {
+    if (!cleanKey) return { sent: false, provider: resolvedProvider, reason: 'no_email_api_key', error: '请填写 Resend API Key。' };
+    if (!cleanFrom) return { sent: false, provider: resolvedProvider, reason: 'invalid_email_from', error: '请填写有效的发件人邮箱。' };
+    headers.Authorization = `Bearer ${cleanKey}`;
+    body = { from: cleanFrom, to: recipients, subject: cleanSubject, text: cleanText, html };
+  } else if (resolvedProvider === 'brevo') {
+    endpoint = BREVO_EMAIL_ENDPOINT;
+    if (!cleanKey) return { sent: false, provider: resolvedProvider, reason: 'no_email_api_key', error: '请填写 Brevo API Key。' };
+    if (!cleanFrom) return { sent: false, provider: resolvedProvider, reason: 'invalid_email_from', error: '请填写已在 Brevo 验证的发件人邮箱。' };
+    headers['api-key'] = cleanKey;
+    body = {
+      sender: { email: cleanFrom, name: 'agy-family' },
+      to: recipients.map((email) => ({ email })),
+      subject: cleanSubject,
+      textContent: cleanText,
+      htmlContent: html,
+    };
+  } else {
+    const check = validateWebhookUrl(customEndpoint);
+    if (!check.ok || !check.url) {
+      return { sent: false, provider: resolvedProvider, reason: 'invalid_email_endpoint', error: check.error || '请填写有效的 HTTPS 发信 API 地址。' };
+    }
+    endpoint = check.url;
+    if (cleanKey) headers.Authorization = `Bearer ${cleanKey}`;
+    body = { from: cleanFrom, to: recipients, subject: cleanSubject, text: cleanText, html, payload };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetchFn(endpoint, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      redirect: 'error',
+      signal: controller.signal,
+    });
+    if (res.status >= 300 && res.status < 400) {
+      return { sent: false, status: res.status, provider: resolvedProvider, error: 'Email API redirects are not allowed.' };
+    }
+    let rawText = '';
+    try {
+      rawText = await readBoundedText(res, MAX_WEBHOOK_RESPONSE_BYTES);
+    } catch {
+      rawText = '';
+    }
+    let parsed = null;
+    if (rawText && rawText.trim().startsWith('{')) {
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        parsed = null;
+      }
+    }
+    if (!res.ok) {
+      const errMsg = parsed?.message || parsed?.error || parsed?.code || rawText.slice(0, 180) || `HTTP ${res.status}`;
+      return { sent: false, status: res.status, provider: resolvedProvider, error: String(errMsg) };
+    }
+    return { sent: true, status: res.status, provider: resolvedProvider, recipients };
+  } catch (err) {
+    return { sent: false, provider: resolvedProvider, error: err?.message || String(err) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function sendDedupedAlert({
   db,
   alertKey,
@@ -327,7 +486,10 @@ export async function sendDedupedAlert({
   const existing = await db.get('SELECT alert_key FROM alert_log WHERE alert_key = ?', [alertKey]);
   if (existing) return { deduped: true, sent: false };
 
-  if (!settings?.webhookUrl) {
+  const hasWebhook = Boolean(settings?.webhookUrl);
+  const hasEmail = isEmailAlertConfigured(settings);
+
+  if (!hasWebhook && !hasEmail) {
     await db.run(
       'INSERT OR IGNORE INTO alert_log (alert_key, kind, summary, sent_at) VALUES (?, ?, ?, ?)',
       [alertKey, kind, `${title} — ${message}`.slice(0, 400), now],
@@ -335,22 +497,70 @@ export async function sendDedupedAlert({
     return { deduped: false, sent: false, logged: true };
   }
 
-  const res = await dispatchWebhook({
-    url: settings.webhookUrl,
-    webhookType: settings.webhookType || 'auto',
-    title,
-    message,
-    payload: { kind, ...payload },
-    fetchFn,
-  });
+  let webhookRes = null;
+  let emailRes = null;
 
-  if (res.sent) {
+  const tasks = [];
+  if (hasWebhook) {
+    tasks.push(
+      dispatchWebhook({
+        url: settings.webhookUrl,
+        webhookType: settings.webhookType || 'auto',
+        title,
+        message,
+        payload: { kind, ...payload },
+        fetchFn,
+      }).then((r) => {
+        webhookRes = r;
+      }),
+    );
+  }
+  if (hasEmail) {
+    const baseRecipients = parseEmailList(settings.emailTo);
+    const extraMemberEmail =
+      settings.emailNotifyMember === true ? validateEmailAddress(payload?.memberEmail || payload?.email) : '';
+    const allRecipients = extraMemberEmail
+      ? parseEmailList([...baseRecipients, extraMemberEmail])
+      : baseRecipients;
+    tasks.push(
+      dispatchEmailAlert({
+        provider: settings.emailProvider,
+        apiKey: settings.emailApiKey,
+        from: settings.emailFrom,
+        to: allRecipients,
+        customEndpoint: settings.emailCustomEndpoint,
+        title,
+        message,
+        payload: { kind, ...payload },
+        fetchFn,
+      }).then((r) => {
+        emailRes = r;
+      }),
+    );
+  }
+  await Promise.all(tasks);
+
+  const anySent = Boolean(webhookRes?.sent || emailRes?.sent);
+  if (anySent) {
     await db.run(
       'INSERT OR IGNORE INTO alert_log (alert_key, kind, summary, sent_at) VALUES (?, ?, ?, ?)',
       [alertKey, kind, `${title} — ${message}`.slice(0, 400), now],
     );
-    return { deduped: false, logged: true, ...res };
+    return {
+      deduped: false,
+      logged: true,
+      sent: true,
+      ...(webhookRes || {}),
+      ...(emailRes ? { email: emailRes } : {}),
+    };
   }
 
-  return { deduped: false, logged: false, ...res };
+  return {
+    deduped: false,
+    logged: false,
+    sent: false,
+    ...(webhookRes || {}),
+    ...(emailRes ? { email: emailRes } : {}),
+    error: webhookRes?.error || emailRes?.error || 'Alert delivery failed.',
+  };
 }

@@ -87,6 +87,22 @@ export const ALLOWED_SETTINGS_KEYS = new Set([
   'unlimitedQuotaPools',
   'deployHookUrl',
   'deployHookToken',
+  'pacingEnabled',
+  'pacingDays',
+  'pacingAlertEnabled',
+  'freeWindowEnabled',
+  'freeWindowDays',
+  'freeWindowUntilWeekday',
+  'freeWindowUntilHour',
+  'restrictedModels',
+  'restrictedModelAction',
+  'emailAlertEnabled',
+  'emailProvider',
+  'emailApiKey',
+  'emailFrom',
+  'emailTo',
+  'emailNotifyMember',
+  'emailCustomEndpoint',
 ]);
 
 export const SESSION_COOKIE_NAME = 'agf_session';

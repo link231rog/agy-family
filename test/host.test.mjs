@@ -86,7 +86,7 @@ test('deployToCloudflare: fresh deploy provisions D1, deploys before secret put,
         };
       }
       if (key === 'd1 migrations') {
-        assert.ok(args.includes('--remote') && args.includes('--force'));
+        assert.ok(args.includes('--remote') && !args.includes('--force'));
         return { status: 0, stdout: 'Applied 5 migrations', stderr: '' };
       }
       if (args[0] === 'deploy') {

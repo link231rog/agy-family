@@ -22,6 +22,14 @@ import {
   UPSERT_SUBSCRIPTION_QUOTA_SQL,
 } from '../http-utils.mjs';
 import {
+  normalizeFreeWindowDays,
+  normalizeFreeWindowUntilHour,
+  normalizeFreeWindowUntilWeekday,
+  normalizePacingDays,
+  normalizeRestrictedModelAction,
+  normalizeRestrictedModels,
+} from '../policy.mjs';
+import {
   compareSemverStr,
   maybeAlertLowMasterQuota,
   maybeAlertMemberQuotaThresholds,
@@ -51,7 +59,15 @@ import {
   syncServerPricingCache,
 } from '../stats.mjs';
 import { deviceCoverageSql, recordCoveredWatermarks, recordPoolChanges } from '../usage-coverage.mjs';
-import { dispatchWebhook, sendDedupedAlert, validateWebhookUrl } from '../webhooks.mjs';
+import {
+  dispatchEmailAlert,
+  dispatchWebhook,
+  normalizeEmailProvider,
+  parseEmailList,
+  sendDedupedAlert,
+  validateEmailAddress,
+  validateWebhookUrl,
+} from '../webhooks.mjs';
 
 function roundQuota1(n) {
   return Math.round((Number(n) || 0) * 10) / 10;
@@ -197,6 +213,8 @@ function sanitizeAdminSettings(settings) {
     deployHookToken: '',
     deployHookConfigured: Boolean(deployHookUrl),
     deployHookTokenConfigured: Boolean(String(settings?.deployHookToken || '').trim()),
+    emailApiKey: '',
+    emailApiKeyConfigured: Boolean(String(settings?.emailApiKey || '').trim()),
   };
 }
 
@@ -868,6 +886,79 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
     if (body?.autoLockRequireFullSync !== undefined && typeof body.autoLockRequireFullSync !== 'boolean') {
       return adminJsonRes({ error: 'Invalid autoLockRequireFullSync (expected a boolean).' }, 400);
     }
+    if (body && body.pacingEnabled !== undefined) {
+      body.pacingEnabled = Boolean(body.pacingEnabled);
+    }
+    if (body && body.pacingDays !== undefined) {
+      const n = Number(body.pacingDays);
+      if (!Number.isFinite(n) || n < 1 || n > 14) {
+        return adminJsonRes({ error: '日均均摊天数须在 1 到 14 天之间。' }, 400);
+      }
+      body.pacingDays = normalizePacingDays(n, 6);
+    }
+    if (body && body.pacingAlertEnabled !== undefined) {
+      body.pacingAlertEnabled = Boolean(body.pacingAlertEnabled);
+    }
+    if (body && body.freeWindowEnabled !== undefined) {
+      body.freeWindowEnabled = Boolean(body.freeWindowEnabled);
+    }
+    if (body && body.freeWindowDays !== undefined) {
+      body.freeWindowDays = normalizeFreeWindowDays(body.freeWindowDays);
+    }
+    if (body && body.freeWindowUntilWeekday !== undefined) {
+      body.freeWindowUntilWeekday = normalizeFreeWindowUntilWeekday(body.freeWindowUntilWeekday);
+    }
+    if (body && body.freeWindowUntilHour !== undefined) {
+      const h = Number(body.freeWindowUntilHour);
+      if (!Number.isFinite(h) || h < 0 || h > 23) {
+        return adminJsonRes({ error: '免限结束小时须在 0 到 23 之间。' }, 400);
+      }
+      body.freeWindowUntilHour = normalizeFreeWindowUntilHour(h, 9);
+    }
+    if (body && body.restrictedModels !== undefined) {
+      body.restrictedModels = normalizeRestrictedModels(body.restrictedModels);
+    }
+    if (body && body.restrictedModelAction !== undefined) {
+      body.restrictedModelAction = normalizeRestrictedModelAction(body.restrictedModelAction);
+    }
+    if (body && body.emailAlertEnabled !== undefined) {
+      body.emailAlertEnabled = Boolean(body.emailAlertEnabled);
+    }
+    if (body && body.emailProvider !== undefined) {
+      body.emailProvider = normalizeEmailProvider(body.emailProvider);
+    }
+    if (body && body.emailNotifyMember !== undefined) {
+      body.emailNotifyMember = Boolean(body.emailNotifyMember);
+    }
+    if (body && body.emailFrom !== undefined) {
+      const rawFrom = String(body.emailFrom || '').trim();
+      if (rawFrom && !validateEmailAddress(rawFrom)) {
+        return adminJsonRes({ error: '发件人邮箱格式无效。' }, 400);
+      }
+      body.emailFrom = rawFrom ? validateEmailAddress(rawFrom) : '';
+    }
+    if (body && body.emailTo !== undefined) {
+      const rawTo = String(body.emailTo || '').trim();
+      const parsedTo = parseEmailList(rawTo);
+      if (rawTo && parsedTo.length === 0) {
+        return adminJsonRes({ error: '收件人邮箱格式无效（多个邮箱可用逗号分隔）。' }, 400);
+      }
+      body.emailTo = parsedTo.join(', ');
+    }
+    if (body && body.emailCustomEndpoint !== undefined) {
+      const epCheck = validateWebhookUrl(body.emailCustomEndpoint);
+      if (!epCheck.ok) {
+        return adminJsonRes({ error: epCheck.error }, 400);
+      }
+      body.emailCustomEndpoint = epCheck.url;
+    }
+    if (body && body.clearEmailApiKey === true) {
+      body.emailApiKey = '';
+    } else if (body && body.emailApiKey !== undefined) {
+      const key = String(body.emailApiKey || '').trim().slice(0, 512);
+      if (key) body.emailApiKey = key;
+      else delete body.emailApiKey;
+    }
     const stmts = [];
     for (const [k, v] of Object.entries(body || {})) {
       if (!ALLOWED_SETTINGS_KEYS.has(k)) continue;
@@ -1048,6 +1139,22 @@ export async function handleAdminRoute({ request, url, path, now, ctx }) {
       title: `[${settings.boardTitle}] Webhook 测试通知`,
       message: 'agy-family 群告警通道配置成功！',
       payload: { kind: 'webhook.test' },
+      fetchFn,
+    });
+    return adminJsonRes(res);
+  }
+
+  if (request.method === 'POST' && path === '/api/admin/email-test') {
+    const settings = await loadSettings(db, envDefaults);
+    const res = await dispatchEmailAlert({
+      provider: settings.emailProvider,
+      apiKey: settings.emailApiKey,
+      from: settings.emailFrom,
+      to: settings.emailTo,
+      customEndpoint: settings.emailCustomEndpoint,
+      title: `[${settings.boardTitle}] 邮箱提醒测试通知`,
+      message: 'agy-family 邮箱告警通道配置成功！后续超日均配速、受限模型（如 Carbon）及配额预警都会通过邮件通知你。',
+      payload: { kind: 'email.test' },
       fetchFn,
     });
     return adminJsonRes(res);

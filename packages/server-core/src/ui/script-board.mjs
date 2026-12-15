@@ -1023,6 +1023,42 @@ function renderMemberRows(d) {
     const integrityTag = m.integrityFlags7d > 0
       ? '<span class="ntag ntag-over" title="' + esc(lang === 'zh' ? '近 7 天检测到 ' + m.integrityFlags7d + ' 条异常风险记录，点击该行展开查看具体说明' : m.integrityFlags7d + ' risk event(s) detected in the past 7 days — click row for details') + '">' + (lang === 'zh' ? '风险 ' : 'Risk ') + m.integrityFlags7d + '</span>'
       : '';
+    const rmList = Array.isArray(m.restrictedModelUsage) ? m.restrictedModelUsage : [];
+    const restrictedTag = rmList.length > 0
+      ? '<span class="ntag ntag-warn" title="' +
+          esc(
+            (lang === 'zh' ? '检测到受限高耗模型使用：' : 'Restricted model usage: ') +
+              rmList.map((r) => r.model + ' (' + r.steps + (lang === 'zh' ? ' 轮 / ' : ' steps / ') + fmtUsd(r.usd) + ')').join('、'),
+          ) +
+        '">⚠ ' + esc(rmList.map((r) => r.pattern || r.model).slice(0, 2).join('/')) + '</span>'
+      : '';
+    const pacingTag = (() => {
+      const p = m.dailyPacing;
+      if (!p || !p.enabled || p.status === 'off' || p.status === 'unlimited') return '';
+      if (p.mode === 'relative' && p.todayUsd <= 0 && p.status !== 'over') return '';
+      if (p.freeWindowActive) {
+        return '<span class="ntag ntag-gray" title="' + esc(lang === 'zh' ? '当前处于周末/重置前免限窗口，不限制使用' : 'Free window active') + '">' + (lang === 'zh' ? '免限中' : 'Free') + '</span>';
+      }
+      if (p.status === 'over') {
+        const lbl = p.mode === 'usd' && p.dailyTargetUsd != null
+          ? (lang === 'zh' ? '超日均 ' + p.ratioPct + '%' : 'Pace ' + p.ratioPct + '%')
+          : (lang === 'zh' ? '超日均 +' + p.deltaPct + '%' : 'Pace +' + p.deltaPct + '%');
+        const tip = p.mode === 'usd' && p.dailyTargetUsd != null
+          ? (lang === 'zh' ? '今日已用 ' + fmtUsd(p.todayUsd) + '，高于 ' + p.days + ' 天日均目标 ' + fmtUsd(p.dailyTargetUsd) + '（仅提醒）' : 'Today ' + fmtUsd(p.todayUsd) + ' vs ' + p.days + 'd avg ' + fmtUsd(p.dailyTargetUsd))
+          : (lang === 'zh' ? '今日消耗占池 ' + p.todayPct + '%，高于 ' + p.days + ' 天日均 ' + p.dailyTargetPct + '%（仅提醒）' : 'Today ' + p.todayPct + '% vs ' + p.days + 'd avg ' + p.dailyTargetPct + '%');
+        return '<span class="ntag ntag-warn" title="' + esc(tip) + '">' + esc(lbl) + '</span>';
+      }
+      if (p.todayPct > 0 || p.todayUsd > 0) {
+        const lbl = p.mode === 'usd' && p.dailyTargetUsd != null
+          ? (lang === 'zh' ? '低于日均 ' + p.ratioPct + '%' : 'Under ' + p.ratioPct + '%')
+          : (lang === 'zh' ? '低于日均 ' + p.todayPct + '/' + p.dailyTargetPct + '%' : 'Under ' + p.todayPct + '/' + p.dailyTargetPct + '%');
+        const tip = p.mode === 'usd' && p.dailyTargetUsd != null
+          ? (lang === 'zh' ? '今日已用 ' + fmtUsd(p.todayUsd) + '，低于 ' + p.days + ' 天日均目标 ' + fmtUsd(p.dailyTargetUsd) : 'Today ' + fmtUsd(p.todayUsd) + ' vs ' + p.days + 'd avg ' + fmtUsd(p.dailyTargetUsd))
+          : (lang === 'zh' ? '今日消耗占池 ' + p.todayPct + '%，低于 ' + p.days + ' 天日均 ' + p.dailyTargetPct + '%' : 'Today ' + p.todayPct + '% vs ' + p.days + 'd avg ' + p.dailyTargetPct + '%');
+        return '<span class="ntag ntag-gray" title="' + esc(tip) + '">' + esc(lbl) + '</span>';
+      }
+      return '';
+    })();
     const lockTag = renderMemberLockTag(m.lock);
     // Only surface non-normal account states as loud pills on Row 1; verified accounts show a clean green check beside email on Row 2.
     const acctAlertTag = m.accountStatus === 'mismatch'
@@ -1253,7 +1289,7 @@ function renderMemberRows(d) {
       '<td><div class="member-cell">' +
         '<span class="toggle-tri' + (isExpanded ? ' open' : '') + '">' + triSvg + '</span>' +
         '<div class="member-info">' +
-          '<div class="member-name-row"><span class="dot" style="background:' + esc(m.color) + '"></span><span class="member-name">' + esc(m.name) + '</span>' + roleTag + meTag + clientVerTag + lockTag + statusTag + acctAlertTag + integrityTag + '</div>' +
+          '<div class="member-name-row"><span class="dot" style="background:' + esc(m.color) + '"></span><span class="member-name">' + esc(m.name) + '</span>' + roleTag + meTag + clientVerTag + lockTag + statusTag + pacingTag + restrictedTag + acctAlertTag + integrityTag + '</div>' +
           '<div class="member-sub">' + statusSubChunk + emailRowItem + '</div>' +
           (m.updateDeviceCount ? '<span class="ntag ntag-warn">' + m.updateDeviceCount + (lang === 'zh' ? ' 台设备需要更新' : (m.updateDeviceCount === 1 ? ' device needs updating' : ' devices need updating')) + '</span>' : '') +
           devRowHtml +
@@ -1897,13 +1933,26 @@ function renderBoard(d) {
   }
 
   // Rules caption in Member Panel Header
-  document.getElementById('rulesLine').textContent = isSubMode
+  const policyNotes = [];
+  if (d.rules?.pacingEnabled) {
+    policyNotes.push(lang === 'zh' ? (d.rules.pacingDays || 6) + ' 天日均配速' : (d.rules.pacingDays || 6) + 'd pacing');
+  }
+  if (d.summary?.freeWindowActive) {
+    policyNotes.push(lang === 'zh' ? '🎉 免限窗口生效中（' + (d.summary.freeWindowLabel || '周末') + '）' : 'Free window active');
+  } else if (d.rules?.freeWindow?.enabled) {
+    policyNotes.push(lang === 'zh' ? '免限：' + (d.rules.freeWindow.labelZh || '周末') : 'Free: ' + (d.rules.freeWindow.labelEn || 'weekend'));
+  }
+  if (Array.isArray(d.rules?.restrictedModels) && d.rules.restrictedModels.length > 0 && d.rules.restrictedModelAction !== 'off') {
+    policyNotes.push((lang === 'zh' ? '受限模型警告：' : 'Warn models: ') + d.rules.restrictedModels.join(', '));
+  }
+  const policySuffix = policyNotes.length ? ' · ' + policyNotes.join(' · ') : '';
+  document.getElementById('rulesLine').textContent = (isSubMode
     ? (lang === 'zh'
-        ? '上限 ' + maxSeats + ' 人 · ' + (subResetCd ? '主号周额度 ' + subResetCd + ' 后自动重置' : '限额随主号周额度自动重置') + '（历史用量保留）· 点击成员展开'
-        : 'Max ' + maxSeats + ' · ' + (subResetCd ? 'weekly quota resets in ' + subResetCd : 'auto-resets with master quota') + ' (history kept) · click row to expand')
+        ? '上限 ' + maxSeats + ' 人 · ' + (subResetCd ? '主号周额度 ' + subResetCd + ' 后自动重置' : '限额随主号周额度自动重置') + '（历史用量保留）'
+        : 'Max ' + maxSeats + ' · ' + (subResetCd ? 'weekly quota resets in ' + subResetCd : 'auto-resets with master quota') + ' (history kept)')
     : (lang === 'zh'
-        ? '上限 ' + maxSeats + ' 人 · 限额随主号周额度自动重置（历史用量保留）· 点击表头排序 / 点击成员展开'
-        : 'Max ' + maxSeats + ' · limits reset with master quota (history kept) · click row to expand');
+        ? '上限 ' + maxSeats + ' 人 · 限额随主号周额度自动重置（历史用量保留）'
+        : 'Max ' + maxSeats + ' · limits reset with master quota (history kept)')) + policySuffix;
 
   // Master Low-Quota Callout Strip
   const banner = document.getElementById('reconcileBanner');

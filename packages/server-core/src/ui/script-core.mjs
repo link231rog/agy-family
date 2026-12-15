@@ -206,6 +206,7 @@ let releaseCheckDone = false;
 let upgradePollTimer = null;
 let upgradePollState = null;
 let pendingClearDeployHookToken = false;
+let pendingClearEmailApiKey = false;
 let editingPriceId = '';
 function compareSemver(a, b) {
   const pa = String(a || '').replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);

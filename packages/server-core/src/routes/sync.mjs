@@ -32,13 +32,20 @@ import {
   UPSERT_SUBSCRIPTION_QUOTA_SQL,
 } from '../http-utils.mjs';
 import {
+  matchRestrictedModel,
+  normalizeRestrictedModelAction,
+  normalizeRestrictedModels,
+} from '../policy.mjs';
+import {
   compareSemverStr,
   evaluateSessionWatermarks,
   fmtBoardHourZh,
   invalidateOverlappingSoloSamples,
+  maybeAlertDailyPacing,
   maybeAlertLowMasterQuota,
   maybeAlertMemberQuotaThresholds,
   maybeAlertQuotaOutliers,
+  maybeAlertRestrictedModels,
   reportQuotaChange,
 } from '../quota-alerts.mjs';
 import {
@@ -397,6 +404,14 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
     const increasedPools = new Set();
     const bypassIncreasedPools = new Set();
     let bypassHasUnclassified = false;
+    const restrictedHitMap = new Map();
+    const restrictedAction = normalizeRestrictedModelAction(settings.restrictedModelAction);
+    const restrictedPatterns = restrictedAction === 'off' ? [] : normalizeRestrictedModels(settings.restrictedModels);
+    const todaySyncWin = getPeriodWindow('today', {
+      now,
+      timezoneOffsetMin: settings.timezoneOffsetMin,
+      cycleResetDay: settings.cycleResetDay,
+    });
     const prevMemberLastSeenAt = Number(member.last_seen_at) || 0;
     let addedSteps = 0;
     let addedTokens = 0;
@@ -529,9 +544,17 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
           addedTokens += deltaTok;
           addedUsd += deltaUsd;
           if (nb.normalizedHour > maxIncreasedBucketHour) maxIncreasedBucketHour = nb.normalizedHour;
-          const bpk = classifyQuotaPoolForModel(normalizeModelName(nb.model));
+          const normMod = normalizeModelName(nb.model);
+          const bpk = classifyQuotaPoolForModel(normMod);
           if (bpk) bypassIncreasedPools.add(bpk);
           else bypassHasUnclassified = true;
+          if (restrictedPatterns.length > 0 && nb.normalizedHour >= todaySyncWin.startMs && matchRestrictedModel(normMod, restrictedPatterns)) {
+            const prevHit = restrictedHitMap.get(normMod) || { model: normMod, steps: 0, tokens: 0, usd: 0 };
+            prevHit.steps += deltaSteps;
+            prevHit.tokens += deltaTok;
+            prevHit.usd += deltaUsd;
+            restrictedHitMap.set(normMod, prevHit);
+          }
         }
         if (curTok >= prevTok + 1000 || nb.estUsd >= prevEstUsd + 0.05) {
           const pk = classifyQuotaPoolForModel(normalizeModelName(nb.model));
@@ -1203,6 +1226,34 @@ export async function handleSyncRoute({ request, path, now, ctx }) {
       now,
       fetchFn,
     });
+
+    if (restrictedHitMap.size > 0 && accountStatus !== 'mismatch') {
+      await maybeAlertRestrictedModels({
+        db,
+        member,
+        deviceId,
+        restrictedHits: Array.from(restrictedHitMap.values()),
+        settings,
+        dateKey: capSnap.dateKey,
+        now,
+        fetchFn,
+      });
+    }
+
+    if (settings.pacingEnabled !== false && settings.pacingAlertEnabled === true) {
+      const emailById = new Map();
+      if (member.email_address) emailById.set(member.id, member.email_address);
+      await maybeAlertDailyPacing({
+        db,
+        todayBoard,
+        targetMembers: quotaAlertTargets,
+        memberEmailById: emailById,
+        settings,
+        dateKey: capSnap.dateKey,
+        now,
+        fetchFn,
+      });
+    }
 
     // Legacy uploaders withhold coverage after any incomplete ACK, even on their final batch.
     const finalBatch = body.incompleteSync === undefined

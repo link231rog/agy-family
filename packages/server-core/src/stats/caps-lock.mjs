@@ -2,6 +2,7 @@
 // and shared AI Credits reconciliation.
 
 import { clampSyncIntervalSeconds } from '../../../core/src/sync-interval-policy.mjs';
+import { evaluateFreeWindow } from '../policy.mjs';
 import { DEFAULT_SETTINGS, INTERNAL_SETTING_KEYS } from '../schema.mjs';
 import { computeBucketUsdServer, DAY_MS, HOUR_MS, roundPct, roundUsd } from './pricing-format.mjs';
 
@@ -370,6 +371,21 @@ export function evaluateMemberLockState({
   }
 
   const isManager = member?.role === 'manager';
+  const freeWindow = evaluateFreeWindow(settings, now);
+  if (policy === 'auto-lock' && !isManager && freeWindow.active) {
+    return {
+      locked: false,
+      source: 'free-window',
+      mode: 'auto',
+      rawMode,
+      reason: '',
+      until: freeWindow.untilMs,
+      lockedAt: null,
+      policy,
+      freeWindowActive: true,
+      freeWindowLabel: freeWindow.labelZh,
+    };
+  }
   if (policy === 'auto-lock' && !isManager) {
     const hasExplicitMemberCap = Boolean(
       (Number(member?.daily_cap_usd) || 0) > 0 ||

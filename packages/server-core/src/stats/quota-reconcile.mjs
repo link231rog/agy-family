@@ -1087,7 +1087,7 @@ export function computeSubscriptionQuotaAllocation({
         unattributedSuspected: uMeta.unattributedSuspected,
         pendingReason, cycleStartMs: info.cycleStartMs, resetAt: info.resetAt, resetInMs: info.resetAt ? Math.max(0, info.resetAt - now) : null,
         memberPoolPct, quotaUsedPct: unlimited ? null : quotaUsedPct, status, provisional: unlimited ? false : provisional, basis,
-        memberUsd: roundUsd(memberUsage.usd), memberTokens: memberUsage.tokens, memberSteps: memberUsage.steps,
+        memberUsd: roundUsd(memberUsage.usd), poolTotalUsd: roundUsd(denom.usd || 0), memberTokens: memberUsage.tokens, memberSteps: memberUsage.steps,
         pendingMembers };
     };
     const gemini = evaluatePool('gemini', 'gemini-weekly');

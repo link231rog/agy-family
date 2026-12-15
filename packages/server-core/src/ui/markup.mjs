@@ -478,6 +478,89 @@ export function renderBodyMarkup({ safeTitle, faviconSvg }) {
           </section>
 
           <section class="settings-section">
+            <div class="settings-section-head">日均配速 · 周末免限 · 受限模型</div>
+            <div class="settings-group settings-group-list">
+              <label class="setting-row setting-switch-row" for="setPacingEnabled">
+                <span class="setting-row-copy">
+                  <span class="setting-row-title">按天数均摊日均配速对比</span>
+                  <span class="setting-row-desc">将成员份额按设定天数（默认 6 天）平摊为每日目标，看板实时标出今日高于或低于日均</span>
+                </span>
+                <span class="agf-switch">
+                  <input type="checkbox" role="switch" id="setPacingEnabled" class="agf-switch-input" checked />
+                  <span class="agf-switch-track" aria-hidden="true"><span class="agf-switch-thumb"></span></span>
+                </span>
+              </label>
+              <div class="setting-row" style="gap:10px;flex-wrap:wrap">
+                <div class="field" style="flex:1;min-width:130px;margin:0">
+                  <label for="setPacingDays">均摊天数（1–14 天）</label>
+                  <input id="setPacingDays" class="mono" type="number" min="1" max="14" value="6" />
+                </div>
+                <label class="setting-switch-row" for="setPacingAlertEnabled" style="flex:2;min-width:210px;display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:pointer">
+                  <span class="setting-row-copy">
+                    <span class="setting-row-title">高于日均时仅发送提醒</span>
+                    <span class="setting-row-desc">触发 Webhook / 邮箱通知，不自动锁定成员</span>
+                  </span>
+                  <span class="agf-switch">
+                    <input type="checkbox" role="switch" id="setPacingAlertEnabled" class="agf-switch-input" />
+                    <span class="agf-switch-track" aria-hidden="true"><span class="agf-switch-thumb"></span></span>
+                  </span>
+                </label>
+              </div>
+
+              <label class="setting-row setting-switch-row" for="setFreeWindowEnabled">
+                <span class="setting-row-copy">
+                  <span class="setting-row-title">周末 / 重置前免限窗口</span>
+                  <span class="setting-row-desc">工作日正常执行超额限制，进入免限窗口后自动放开 auto-lock（不影响手动锁）</span>
+                </span>
+                <span class="agf-switch">
+                  <input type="checkbox" role="switch" id="setFreeWindowEnabled" class="agf-switch-input" />
+                  <span class="agf-switch-track" aria-hidden="true"><span class="agf-switch-thumb"></span></span>
+                </span>
+              </label>
+              <div class="setting-row" style="flex-direction:column;align-items:stretch;gap:8px">
+                <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;font-size:12px">
+                  <span style="color:var(--muted)">全天免限：</span>
+                  <label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" class="free-day-chk" value="6" checked /> 周六</label>
+                  <label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" class="free-day-chk" value="0" /> 周日</label>
+                  <label style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" class="free-day-chk" value="5" /> 周五</label>
+                </div>
+                <div class="row-2" style="margin:0">
+                  <div class="field" style="margin:0">
+                    <label for="setFreeWindowUntilWeekday">跨日延续截止星期</label>
+                    <select id="setFreeWindowUntilWeekday">
+                      <option value="0">周日（重置日）</option>
+                      <option value="1">周一</option>
+                      <option value="6">周六</option>
+                      <option value="none">不跨日延续</option>
+                    </select>
+                  </div>
+                  <div class="field" style="margin:0">
+                    <label for="setFreeWindowUntilHour">截止小时（本地时间 0–23）</label>
+                    <input id="setFreeWindowUntilHour" class="mono" type="number" min="0" max="23" value="9" />
+                  </div>
+                </div>
+              </div>
+
+              <div class="setting-row" style="flex-direction:column;align-items:stretch;gap:8px">
+                <div class="row-2" style="margin:0">
+                  <div class="field" style="margin:0">
+                    <label for="setRestrictedModelAction">受限高耗模型警告</label>
+                    <select id="setRestrictedModelAction">
+                      <option value="warn">开启警告（看板高亮 + 审计 + 通知）</option>
+                      <option value="off">关闭</option>
+                    </select>
+                  </div>
+                  <div class="field" style="margin:0">
+                    <label for="setRestrictedModels">受限模型关键词（逗号分隔）</label>
+                    <input id="setRestrictedModels" class="mono" placeholder="carbon" value="carbon" />
+                  </div>
+                </div>
+                <div class="setting-row-desc">匹配任意包含关键词的模型（如 <code class="inline-preview mono">carbon</code> 匹配 Gemini 4 Carbon），成员新增使用时触发警告与邮件/群通知。</div>
+              </div>
+            </div>
+          </section>
+
+          <section class="settings-section">
             <div class="settings-section-head" data-i18n="secAccessPrivacy">访问与隐私</div>
             <div class="settings-group settings-group-list">
               <div class="setting-row setting-row-access">
@@ -625,6 +708,66 @@ export function renderBodyMarkup({ safeTitle, faviconSvg }) {
             <button type="button" class="btn btn-primary" id="saveNotifyBtn" data-i18n="saveNotify">保存通知设置</button>
             <button type="button" class="btn" id="testWebhookBtn" data-i18n="testWebhook">发送测试通知</button>
             <span id="notifyMsg" class="msg-line" style="margin:0;color:var(--good)"></span>
+          </div>
+
+          <div class="sec-h" style="margin-top:8px">邮箱提醒（Email）</div>
+          <div class="settings-group settings-group-list" style="margin-bottom:14px">
+            <label class="setting-row setting-switch-row" for="setEmailAlertEnabled">
+              <span class="setting-row-copy">
+                <span class="setting-row-title">启用邮箱告警通道</span>
+                <span class="setting-row-desc">超日均配速、使用受限模型（如 Carbon）、周池超额与防篡改事件都会同步发送邮件</span>
+              </span>
+              <span class="agf-switch">
+                <input type="checkbox" role="switch" id="setEmailAlertEnabled" class="agf-switch-input" />
+                <span class="agf-switch-track" aria-hidden="true"><span class="agf-switch-thumb"></span></span>
+              </span>
+            </label>
+            <div class="setting-row" style="flex-direction:column;align-items:stretch;gap:8px">
+              <div class="row-2" style="margin:0">
+                <div class="field" style="margin:0">
+                  <label for="setEmailProvider">发信服务</label>
+                  <select id="setEmailProvider">
+                    <option value="resend">Resend（免费 3000 封/月 · 推荐）</option>
+                    <option value="brevo">Brevo（免费 300 封/天）</option>
+                    <option value="custom">自定义 HTTPS 发信 API</option>
+                  </select>
+                </div>
+                <div class="field" style="margin:0">
+                  <label for="setEmailFrom">发件人邮箱</label>
+                  <input id="setEmailFrom" class="mono" placeholder="onboarding@resend.dev" />
+                </div>
+              </div>
+              <div class="field" style="margin:0">
+                <label for="setEmailTo">收件人邮箱（多个用逗号分隔）</label>
+                <input id="setEmailTo" class="mono" placeholder="you@gmail.com" />
+              </div>
+              <div class="field" id="emailCustomEndpointRow" style="margin:0;display:none">
+                <label for="setEmailCustomEndpoint">自定义发信 HTTPS API 地址</label>
+                <input id="setEmailCustomEndpoint" class="mono" type="url" placeholder="https://..." />
+              </div>
+              <div class="field" style="margin:0">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px">
+                  <label for="setEmailApiKey" style="margin:0">发信 API Key（仅服务端加密保存）</label>
+                  <button type="button" class="quota-fill-btn" id="clearEmailApiKeyBtn" style="display:none">清除已存 Key</button>
+                </div>
+                <input id="setEmailApiKey" class="mono" type="password" autocomplete="new-password" placeholder="re_...（也可通过 wrangler secret put EMAIL_API_KEY 注入）" />
+              </div>
+              <label class="setting-switch-row" for="setEmailNotifyMember" style="display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:pointer;padding-top:4px">
+                <span class="setting-row-copy">
+                  <span class="setting-row-title">同时抄送触发告警的成员邮箱</span>
+                  <span class="setting-row-desc">仅当使用已验证自有发信域名（或 Brevo）时建议开启；Resend 免费测试发件人仅能发往你本人注册邮箱</span>
+                </span>
+                <span class="agf-switch">
+                  <input type="checkbox" role="switch" id="setEmailNotifyMember" class="agf-switch-input" />
+                  <span class="agf-switch-track" aria-hidden="true"><span class="agf-switch-thumb"></span></span>
+                </span>
+              </label>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding-top:2px">
+                <button type="button" class="btn btn-primary" id="saveEmailBtn">保存邮箱设置</button>
+                <button type="button" class="btn" id="testEmailBtn">发送测试邮件</button>
+                <span id="emailMsg" class="msg-line" style="margin:0;color:var(--good)"></span>
+              </div>
+            </div>
           </div>
 
           <div class="sec-h" data-i18n="alertsTitle">近期通知记录</div>

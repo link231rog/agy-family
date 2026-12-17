@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import { readdirSync, readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { sha256Hex } from '../packages/server-core/src/crypto.mjs';
 import { SERVER_VERSION } from '../packages/server-core/src/index.mjs';
 import workerEntry, { createD1Adapter } from '../packages/worker/src/index.mjs';
 
@@ -11,17 +13,22 @@ function createMockD1Binding() {
 
   return {
     stats,
+    exec: sql => sqlite.exec(sql),
     close: () => sqlite.close(),
     prepare(sql) {
       let bound = [];
-      const execRun = () => {
+      const execInBatch = () => {
         if (/^\s*CREATE\s+(TABLE|INDEX)/i.test(sql)) stats.ddlCount += 1;
         const ps = sqlite.prepare(sql);
+        if (/^\s*(SELECT|PRAGMA|WITH)\b/i.test(sql)) {
+          const results = bound.length > 0 ? ps.all(...bound) : ps.all();
+          return { results, success: true };
+        }
         const info = bound.length > 0 ? ps.run(...bound) : ps.run();
-        return { success: true, meta: { changes: info.changes } };
+        return { results: [], success: true, meta: { changes: info.changes } };
       };
       const stmt = {
-        _execRun: execRun,
+        _execRun: execInBatch,
         bind(...params) {
           bound = params;
           return stmt;
@@ -36,7 +43,7 @@ function createMockD1Binding() {
           return (bound.length > 0 ? ps.get(...bound) : ps.get()) ?? null;
         },
         async run() {
-          return execRun();
+          return execInBatch();
         },
       };
       return stmt;
@@ -56,6 +63,53 @@ function createMockD1Binding() {
     },
   };
 }
+
+test('D1 migration preserves old fork totals until the bound account can correct them (#34)', async t => {
+  const migrations = new URL('../packages/worker/migrations/', import.meta.url);
+  const hourMs = Math.floor(Date.now() / 3_600_000) * 3_600_000;
+  const emailHash = 'a'.repeat(64);
+  for (const useMigration of [true, false]) {
+    const DB = createMockD1Binding();
+    t.after(() => DB.close());
+    const apply = file => DB.exec(readFileSync(new URL(file, migrations), 'utf8'));
+    readdirSync(migrations).filter(f => f.endsWith('.sql') && f < '0020').sort().forEach(apply);
+    const db = createD1Adapter(DB);
+    await db.run(`INSERT INTO members(id, name, token_hash, expected_email_hash, created_at)
+      VALUES ('m', 'Test', ?, ?, 1)`, [await sha256Hex('fixture'), emailHash]);
+    DB.exec(`
+      INSERT INTO member_devices(member_id, device_id, client_version, first_seen_at, last_seen_at)
+        VALUES ('m', 'pc', '0.7.10', 1, 1);
+      INSERT INTO device_odometers(member_id, device_id, max_db_files, max_all_time_steps, max_all_time_tokens,
+        last_db_files, last_all_time_steps, last_all_time_tokens, updated_at)
+        VALUES ('m', 'pc', 28, 2268, 2268000, 28, 2268, 2268000, 1);
+      INSERT INTO usage_buckets(member_id, device_id, source, bucket_hour_ms, model, steps, input_tokens, updated_at)
+        VALUES ('m', 'pc', 'desktop', ${hourMs}, 'Claude Sonnet 4.6', 2268, 2268000, 1);
+    `);
+    if (useMigration) apply('0020_native_fork_dedup.sql');
+    const env = { DB, AGY_FAMILY_ADMIN_KEY: 'fixture-admin' };
+    const sync = async hash => {
+      const response = await workerEntry.fetch(new Request('https://board.test/api/sync', {
+        method: 'POST', headers: { Authorization: 'Bearer fixture', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          deviceId: 'pc', client: { version: '0.7.15' }, account: { emailHash: hash, status: 'verified' },
+          odometer: { dbFiles: 28, allTimeSteps: 81, allTimeTokens: 81000 },
+          nativeForks: { complete: true, affected: 1, removedSteps: 2187, removedTokens: 2187000 },
+          buckets: [{ source: 'desktop', model: 'Claude Sonnet 4.6', hourMs, steps: 81, inputTokens: 81000,
+            forkCopies: [2187000, 0, 0, 0, 2187] }],
+        }),
+      }), env);
+      const result = await response.json();
+      assert.ok(response.ok, JSON.stringify(result.error));
+      return result;
+    };
+    assert.equal((await sync('b'.repeat(64))).pausedByAccountMismatch, true);
+    assert.equal((await db.get('SELECT steps FROM usage_buckets')).steps, 2268);
+    assert.equal((await sync(emailHash)).integrityBlocked, 0);
+    assert.equal((await db.get('SELECT steps FROM usage_buckets WHERE native_forks_fixed = 1')).steps, 81);
+    assert.equal((await db.get('SELECT max_all_time_steps FROM device_odometers WHERE native_forks_fixed = 1')).max_all_time_steps, 81);
+    assert.equal((await db.get('SELECT COUNT(*) AS n FROM integrity_events')).n, 0);
+  }
+});
 
 test('Cloudflare Worker D1 adapter runs schema once per isolate, batches sync writes, and serves board identically', async () => {
   const mockD1 = createMockD1Binding();
@@ -217,4 +271,39 @@ test('Worker ticket consumption creates exactly one session per valid ticket und
   await d1.prepare('UPDATE web_tickets SET expires_at = 0').run();
   assert.equal((await redeem(expired.enterUrl)).status, 401);
   assert.equal((await d1.prepare('SELECT COUNT(*) AS n FROM web_sessions').first()).n, 1);
+});
+
+test('Worker D1 claims just one manager request and keeps earlier quota timestamps on a partial upload', async (t) => {
+  const db = createMockD1Binding();
+  t.after(() => db.close());
+  const env = { DB: db, AGY_FAMILY_ADMIN_KEY: 'admin-test-only' };
+  const base = 'https://quota.workers.dev/api/admin/';
+  const api = async (path, body) => {
+    const res = await workerEntry.fetch(
+      new Request(base + path, {
+        method: body ? 'POST' : 'GET',
+        headers: { 'Content-Type': 'application/json', 'X-Admin-Key': env.AGY_FAMILY_ADMIN_KEY },
+        body: body ? JSON.stringify(body) : undefined,
+      }),
+      env,
+    );
+    assert.equal(res.status, 200);
+    return res.json();
+  };
+  const refresh = (action, fields = {}) => api('master-quota/refresh', { action, ...fields });
+  const emailHash = 'f'.repeat(64);
+  const observedAt = Date.now() - 900_000;
+  await api('master-quota', { emailHash, source: 'agy-family-statusline', thirdPartyWeeklyPct: 72, observedAt });
+  assert.equal((await refresh('request')).state, 'pending');
+  const claims = await Promise.all([refresh('claim'), refresh('claim')]);
+  assert.equal(claims.filter((c) => c.id).length, 1);
+  const { id } = claims.find((c) => c.id);
+  await api('master-quota', { emailHash, source: 'agy-usage', geminiWeeklyPct: 61, observedAt: Date.now() });
+  await refresh('finish', { id, reason: 'captured' });
+  const { quotaRefresh, masterSubscriptionQuota: quota, settings } = await api('overview');
+  assert.equal(quotaRefresh.state, 'captured');
+  assert.equal(quota.windowObservedAt['3p-weekly'], observedAt);
+  assert.equal(quota.windowSource['gemini-weekly'], 'agy-usage');
+  assert.equal(settings.master_quota_refresh, undefined);
+  assert.equal(JSON.stringify(quotaRefresh).includes(id), false);
 });

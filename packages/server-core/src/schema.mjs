@@ -2,6 +2,13 @@
 // Identical SQL works on both Cloudflare D1 and Node.js built-in node:sqlite.
 
 import { DEFAULT_POLICY_SETTINGS } from './policy.mjs';
+import { QUOTA_WINDOWS } from '../../core/src/quota-windows.mjs';
+
+const quotaMetadataColumns = QUOTA_WINDOWS.flatMap(({column}) => [
+  [column + '_observed_at', 'INTEGER'],
+  [column + '_provider', 'TEXT'],
+  [column + '_verified', 'INTEGER'],
+]);
 
 // Google Family Group official seat limit: 1 family manager + up to 5 family members = 6 total.
 export const MAX_FAMILY_MEMBERS = 6;
@@ -11,9 +18,12 @@ export const MAX_FAMILY_MEMBERS = 6;
 // settings.key = 'schema_version' and cold starts then cost a single D1 round-trip.
 // .1 = v0.7.7 upstream columns (members.quota_pct_gemini / members.quota_pct_3p).
 // 2026-12-14.1 = v0.7.10 pool full-coverage watermark (quota_pool_changes.covered_pct/at/usd).
-export const SCHEMA_VERSION = '2026-12-14.1';
+// 2026-12-15.1 = individual quota window timestamps, provenance and identity verification.
+// 2026-12-16.1 = one-time correction of duplicated native forks, including interrupted batches.
+export const SCHEMA_VERSION = '2026-12-16.1';
 export const SCHEMA_VERSION_SETTING_KEY = 'schema_version';
-export const INTERNAL_SETTING_KEYS = new Set([SCHEMA_VERSION_SETTING_KEY]);
+export const QUOTA_REFRESH_KEY = 'master_quota_refresh';
+export const INTERNAL_SETTING_KEYS = new Set([SCHEMA_VERSION_SETTING_KEY, QUOTA_REFRESH_KEY]);
 
 export const SCHEMA_STATEMENTS = Object.freeze([
   `CREATE TABLE IF NOT EXISTS settings (
@@ -61,6 +71,7 @@ export const SCHEMA_STATEMENTS = Object.freeze([
     thinking_tokens INTEGER NOT NULL DEFAULT 0,
     steps INTEGER NOT NULL DEFAULT 0,
     est_usd REAL NOT NULL DEFAULT 0,
+    native_forks_fixed INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (member_id, device_id, bucket_hour_ms, source, model)
   )`,
@@ -90,6 +101,7 @@ export const SCHEMA_STATEMENTS = Object.freeze([
     last_all_time_tokens INTEGER NOT NULL DEFAULT 0,
     last_nonzero_at INTEGER,
     session_watermarks_json TEXT,
+    native_forks_fixed INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (member_id, device_id)
   )`,
@@ -184,6 +196,7 @@ export const SCHEMA_STATEMENTS = Object.freeze([
     third_party_5h_reset_at INTEGER,
     third_party_weekly_pct REAL,
     third_party_weekly_reset_at INTEGER,
+    ${quotaMetadataColumns.map(([name, type]) => name + ' ' + type).join(',\n    ')},
     source TEXT,
     observed_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
@@ -248,6 +261,9 @@ export const DEFAULT_SETTINGS = Object.freeze({
 });
 
 const LEGACY_COLUMN_MIGRATIONS = Object.freeze([
+  ['usage_buckets', [['native_forks_fixed', 'ALTER TABLE usage_buckets ADD COLUMN native_forks_fixed INTEGER NOT NULL DEFAULT 0']]],
+  ['subscription_quotas', quotaMetadataColumns.map(([name, type]) =>
+    [name, `ALTER TABLE subscription_quotas ADD COLUMN ${name} ${type}`])],
   [
     'members',
     [
@@ -269,7 +285,10 @@ const LEGACY_COLUMN_MIGRATIONS = Object.freeze([
   ],
   [
     'device_odometers',
-    [['session_watermarks_json', 'ALTER TABLE device_odometers ADD COLUMN session_watermarks_json TEXT']],
+    [
+      ['session_watermarks_json', 'ALTER TABLE device_odometers ADD COLUMN session_watermarks_json TEXT'],
+      ['native_forks_fixed', 'ALTER TABLE device_odometers ADD COLUMN native_forks_fixed INTEGER NOT NULL DEFAULT 0'],
+    ],
   ],
   [
     'quota_pool_changes',

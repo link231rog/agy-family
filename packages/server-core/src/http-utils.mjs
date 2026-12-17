@@ -1,10 +1,17 @@
 // HTTP response builders, request parsers, cookie/session encoding,
 // and shared SQL upsert helpers for server-core.
 
+import { QUOTA_SOURCES, QUOTA_WINDOWS } from '../../core/src/quota-windows.mjs';
 import { sha256Hex } from './crypto.mjs';
 
-export const SERVER_VERSION = '0.7.10';
+export const SERVER_VERSION = '0.7.16';
 export const RECENT_CLIENT_VERSIONS = [
+  '0.7.16',
+  '0.7.15',
+  '0.7.14',
+  '0.7.13',
+  '0.7.12',
+  '0.7.11',
   '0.7.10',
   '0.7.9',
   '0.7.8',
@@ -163,7 +170,7 @@ export function safeDecodeURIComponent(raw) {
 }
 
 export function encodeSessionSnapshot({ memberTokenHash = null, adminKeyHash = null, scope = 'member' }) {
-  if (scope === 'admin') {
+  if (scope === 'admin' || scope === 'viewer') {
     if (!adminKeyHash) return null;
     return memberTokenHash ? `${memberTokenHash}|admin:${adminKeyHash}` : `admin:${adminKeyHash}`;
   }
@@ -395,6 +402,38 @@ export async function runBatchedWrites(db, statements) {
   }
 }
 
+export async function runBatchRead(db, statements = []) {
+  if (!Array.isArray(statements) || statements.length === 0) return [];
+  if (typeof db.batchRead === 'function') {
+    try {
+      const rowsList = await db.batchRead(statements);
+      if (Array.isArray(rowsList) && rowsList.length === statements.length) {
+        return rowsList.map((r) => (Array.isArray(r) ? r : []));
+      }
+    } catch (err) {
+      if (!/no such (table|column)/i.test(String(err?.message || err || ''))) {
+        throw err;
+      }
+      // Fall back to per-statement execution so minimal/pre-migration fixture DBs can
+      // gracefully skip optional tables without masking real database errors.
+    }
+  }
+  const out = [];
+  for (const s of statements) {
+    try {
+      const rows = await db.all(s.sql, s.params || []);
+      out.push(Array.isArray(rows) ? rows : []);
+    } catch (err) {
+      if (s.optional && /no such (table|column)/i.test(String(err?.message || err || ''))) {
+        out.push([]);
+      } else {
+        throw err;
+      }
+    }
+  }
+  return out;
+}
+
 export const UPSERT_MEMBER_DEVICE_SQL = `INSERT INTO member_devices
   (member_id, device_id, platform, client_kind, client_version, last_ip, last_country, last_city, last_seen_at, first_seen_at)
  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -408,44 +447,53 @@ export const UPSERT_MEMBER_DEVICE_SQL = `INSERT INTO member_devices
    last_city = CASE WHEN excluded.last_city != '' THEN excluded.last_city ELSE member_devices.last_city END,
    last_seen_at = excluded.last_seen_at`;
 
+// Keep one row per scope. A late Claude measurement may be newer for Claude
+// even when a newer Gemini write has already advanced the row's observed_at.
+const quotaColumns = QUOTA_WINDOWS.flatMap(({ column }) =>
+  ['pct', 'reset_at', 'observed_at', 'provider', 'verified'].map(suffix => column + '_' + suffix));
+const quotaFields = ['scope', 'member_id', 'account_label', 'plan_tier', ...quotaColumns, 'source', 'observed_at', 'updated_at'];
+const newerQuotaRow = "(excluded.observed_at >= subscription_quotas.observed_at OR excluded.source = 'manual')";
+const windowGuards = QUOTA_WINDOWS.map(({ column }) =>
+  `(excluded.${column}_pct IS NOT NULL AND (subscription_quotas.${column}_pct IS NULL
+    OR excluded.${column}_observed_at >= COALESCE(subscription_quotas.${column}_observed_at, subscription_quotas.observed_at)
+    OR excluded.source = 'manual'))`);
+const windowUpdates = QUOTA_WINDOWS.flatMap(({ column }, i) =>
+  ['pct', 'reset_at', 'observed_at', 'provider', 'verified'].map(suffix => {
+    const key = column + '_' + suffix;
+    // Freeze the old row metadata before a partial upload changes its shared fields.
+    const legacy = {
+      observed_at: 'subscription_quotas.observed_at',
+      provider: `CASE WHEN subscription_quotas.source IN ('manual','${QUOTA_SOURCES.join("','")}') THEN subscription_quotas.source ELSE 'sync' END`,
+      verified: "CASE WHEN subscription_quotas.source = 'sync-unbound' THEN 0 ELSE 1 END",
+    }[suffix];
+    const previous = legacy
+      ? `CASE WHEN subscription_quotas.${column}_pct IS NOT NULL THEN COALESCE(subscription_quotas.${key}, ${legacy}) END`
+      : 'subscription_quotas.' + key;
+    return `${key} = CASE WHEN ${windowGuards[i]} THEN excluded.${key} ELSE ${previous} END`;
+  }));
+
 export const UPSERT_SUBSCRIPTION_QUOTA_SQL = `INSERT INTO subscription_quotas
-  (scope, member_id, account_label, plan_tier, gemini_5h_pct, gemini_5h_reset_at, gemini_weekly_pct, gemini_weekly_reset_at, third_party_5h_pct, third_party_5h_reset_at, third_party_weekly_pct, third_party_weekly_reset_at, source, observed_at, updated_at)
- VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
- ON CONFLICT (scope)
- DO UPDATE SET
+  (${quotaFields.join(', ')}) VALUES (${quotaFields.map(() => '?').join(', ')})
+ ON CONFLICT (scope) DO UPDATE SET
    member_id = COALESCE(excluded.member_id, subscription_quotas.member_id),
-   account_label = CASE WHEN excluded.account_label != '' THEN excluded.account_label ELSE subscription_quotas.account_label END,
-   plan_tier = CASE WHEN excluded.plan_tier != '' THEN excluded.plan_tier ELSE subscription_quotas.plan_tier END,
-   gemini_5h_pct = COALESCE(excluded.gemini_5h_pct, subscription_quotas.gemini_5h_pct),
-   gemini_5h_reset_at = CASE WHEN excluded.gemini_5h_pct IS NOT NULL THEN excluded.gemini_5h_reset_at ELSE subscription_quotas.gemini_5h_reset_at END,
-   gemini_weekly_pct = COALESCE(excluded.gemini_weekly_pct, subscription_quotas.gemini_weekly_pct),
-   gemini_weekly_reset_at = CASE WHEN excluded.gemini_weekly_pct IS NOT NULL THEN excluded.gemini_weekly_reset_at ELSE subscription_quotas.gemini_weekly_reset_at END,
-   third_party_5h_pct = COALESCE(excluded.third_party_5h_pct, subscription_quotas.third_party_5h_pct),
-   third_party_5h_reset_at = CASE WHEN excluded.third_party_5h_pct IS NOT NULL THEN excluded.third_party_5h_reset_at ELSE subscription_quotas.third_party_5h_reset_at END,
-   third_party_weekly_pct = COALESCE(excluded.third_party_weekly_pct, subscription_quotas.third_party_weekly_pct),
-   third_party_weekly_reset_at = CASE WHEN excluded.third_party_weekly_pct IS NOT NULL THEN excluded.third_party_weekly_reset_at ELSE subscription_quotas.third_party_weekly_reset_at END,
-   source = excluded.source,
-   observed_at = excluded.observed_at,
+   account_label = CASE WHEN ${newerQuotaRow} AND excluded.account_label != '' THEN excluded.account_label ELSE subscription_quotas.account_label END,
+   plan_tier = CASE WHEN ${newerQuotaRow} AND excluded.plan_tier != '' THEN excluded.plan_tier ELSE subscription_quotas.plan_tier END,
+   ${windowUpdates.join(',\n   ')},
+   source = CASE WHEN ${newerQuotaRow} THEN excluded.source ELSE subscription_quotas.source END,
+   observed_at = MAX(excluded.observed_at, subscription_quotas.observed_at),
    updated_at = excluded.updated_at
- WHERE excluded.observed_at >= subscription_quotas.observed_at OR excluded.source = 'manual'`;
+ WHERE ${windowGuards.join(' OR ')}`;
 
 export function buildSubscriptionQuotaParams(scope, memberId, norm, now) {
   return [
-    scope,
-    memberId || null,
-    norm.accountLabel || '',
-    norm.planTier || '',
-    norm.gemini5hPct,
-    norm.gemini5hResetAt,
-    norm.geminiWeeklyPct,
-    norm.geminiWeeklyResetAt,
-    norm.thirdParty5hPct,
-    norm.thirdParty5hResetAt,
-    norm.thirdPartyWeeklyPct,
-    norm.thirdPartyWeeklyResetAt,
-    norm.source || 'sync',
-    norm.observedAt || now,
-    now,
+    scope, memberId || null, norm.accountLabel || '', norm.planTier || '',
+    ...QUOTA_WINDOWS.flatMap(({ id, field }) => {
+      const pct = norm[field + 'Pct'];
+      if (pct == null) return [null, null, null, null, null];
+      return [pct, norm[field + 'ResetAt'], norm.windowObservedAt[id],
+        norm.source === 'manual' ? 'manual' : norm.windowSource[id], norm.verified ? 1 : 0];
+    }),
+    norm.source || 'sync', norm.observedAt || now, now,
   ];
 }
 
@@ -471,8 +519,7 @@ export const UPSERT_BUCKET_SQL = `INSERT INTO usage_buckets
    excluded.thinking_tokens > usage_buckets.thinking_tokens OR
    excluded.steps > usage_buckets.steps`;
 
-// One-time controlled overwrite used strictly for t3code/acp buckets during a verified
-// <=0.7.7 -> >=0.7.8 fork-deduplication upgrade with no DB files deleted and no prior downgrade.
+// One-time controlled overwrite for a verified scanner migration.
 export const REBASELINE_BUCKET_SQL = `INSERT INTO usage_buckets
   (member_id, device_id, bucket_hour_ms, source, model, input_tokens, output_tokens, cache_read_tokens, thinking_tokens, steps, est_usd, updated_at)
  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -485,6 +532,17 @@ export const REBASELINE_BUCKET_SQL = `INSERT INTO usage_buckets
    steps = excluded.steps,
    est_usd = excluded.est_usd,
    updated_at = excluded.updated_at`;
+
+// The row guard survives interrupted uploads. Recheck the device and original
+// counters at write time so a stale request cannot replace a concurrent sync.
+export const REBASELINE_NATIVE_BUCKET_SQL = REBASELINE_BUCKET_SQL + `,
+   native_forks_fixed = 1
+ WHERE usage_buckets.native_forks_fixed = 0
+   AND usage_buckets.source IN ('desktop','cli')
+   AND usage_buckets.steps = ? AND usage_buckets.input_tokens = ? AND usage_buckets.output_tokens = ?
+   AND usage_buckets.cache_read_tokens = ? AND usage_buckets.thinking_tokens = ?
+   AND EXISTS (SELECT 1 FROM device_odometers d WHERE d.member_id = excluded.member_id
+     AND d.device_id = excluded.device_id AND d.native_forks_fixed = 0)`;
 
 export const UPSERT_ODOMETER_SQL = `INSERT INTO device_odometers
   (member_id, device_id, max_db_files, max_all_time_steps, max_all_time_tokens, last_db_files, last_all_time_steps, last_all_time_tokens, last_nonzero_at, session_watermarks_json, updated_at)
@@ -509,6 +567,31 @@ export const REBASELINE_ODOMETER_SQL = `INSERT INTO device_odometers
  ON CONFLICT (member_id, device_id)
  DO UPDATE SET
    max_db_files = MAX(device_odometers.max_db_files, excluded.max_db_files),
+   max_all_time_steps = excluded.max_all_time_steps,
+   max_all_time_tokens = excluded.max_all_time_tokens,
+   last_db_files = excluded.last_db_files,
+   last_all_time_steps = excluded.last_all_time_steps,
+   last_all_time_tokens = excluded.last_all_time_tokens,
+   last_nonzero_at = COALESCE(excluded.last_nonzero_at, device_odometers.last_nonzero_at),
+   session_watermarks_json = COALESCE(excluded.session_watermarks_json, device_odometers.session_watermarks_json),
+   updated_at = excluded.updated_at`;
+
+// Complete the native migration only if no newer sync has raised the high-water marks.
+export const REBASELINE_NATIVE_ODOMETER_SQL = REBASELINE_ODOMETER_SQL + `,
+   native_forks_fixed = 1
+ WHERE device_odometers.native_forks_fixed = 0
+   AND device_odometers.max_db_files = ?
+   AND device_odometers.max_all_time_steps = ?
+   AND device_odometers.max_all_time_tokens = ?`;
+
+// Used once when a bound device upgrades from <= 0.7.11 to >= 0.7.12 and skips Orca by default,
+// resetting max_db_files as well so future benign single-chat cleanups do not trip the old Orca-inclusive peak.
+export const REBASELINE_ODOMETER_FULL_SQL = `INSERT INTO device_odometers
+  (member_id, device_id, max_db_files, max_all_time_steps, max_all_time_tokens, last_db_files, last_all_time_steps, last_all_time_tokens, last_nonzero_at, session_watermarks_json, updated_at)
+ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ ON CONFLICT (member_id, device_id)
+ DO UPDATE SET
+   max_db_files = excluded.max_db_files,
    max_all_time_steps = excluded.max_all_time_steps,
    max_all_time_tokens = excluded.max_all_time_tokens,
    last_db_files = excluded.last_db_files,

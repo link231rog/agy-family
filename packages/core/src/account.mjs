@@ -15,12 +15,14 @@ import { dirname, join } from 'node:path';
 import { estimateUsageUsd } from './pricing.mjs';
 import { loadSqliteAsync, loadSqliteSync } from './quiet-sqlite-warning.mjs';
 import { decodeCredentialJson, readAntigravitySystemCredentialSecret } from './system-credential.mjs';
+import { readSqliteFileWithWal } from './wal.mjs';
 
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/i;
 const EMAIL_BASIC_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const LEDGER_RETENTION_MS = 35 * 24 * 60 * 60 * 1000;
 const ACTIVE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const SYSTEM_CRED_CACHE_TTL_MS = 5 * 60 * 1000;
+const CLI_SESSION_TTL_MS = 5 * 60 * 1000;
 
 export function normalizeEmail(rawEmail) {
   const s = String(rawEmail || '').trim().toLowerCase();
@@ -104,7 +106,7 @@ function writeAccountCacheAtomic(cacheFile, data) {
 
 export function writeActiveAccountCache(
   emailHash,
-  { home = homedir(), slot = 'any', source = 'detected', now = Date.now() } = {},
+  { home = homedir(), slot = 'any', source = 'detected', now = Date.now(), busy = false } = {},
 ) {
   const cleanHash = normalizeSha256Hex(emailHash);
   if (!cleanHash) return false;
@@ -119,6 +121,7 @@ export function writeActiveAccountCache(
       }
     }
     const entry = { emailHash: cleanHash, source: String(source || 'detected').slice(0, 24), observedAt: now };
+    if (busy && slot === 'cli') entry.busy = true;
     const next = {
       ...existing,
       emailHash: cleanHash,
@@ -133,15 +136,17 @@ export function writeActiveAccountCache(
   }
 }
 
-function readActiveAccountCache(home, now) {
+function readActiveAccountCache(home, now, maxAgeMs = ACTIVE_CACHE_TTL_MS) {
   try {
     const cacheFile = join(home, '.config', 'agy-family', 'active-account.json');
     if (!existsSync(cacheFile)) return { any: '', desktop: '', ide: '', cli: '', systemCred: null };
     const cached = JSON.parse(readFileSync(cacheFile, 'utf8')) || {};
+    const ttl = Math.max(0, Number(maxAgeMs) || ACTIVE_CACHE_TTL_MS);
     const fresh = (entry) =>
       entry &&
       normalizeSha256Hex(entry.emailHash) &&
-      now - Number(entry.observedAt || 0) <= ACTIVE_CACHE_TTL_MS
+      now >= Number(entry.observedAt || 0) &&
+      now - Number(entry.observedAt || 0) <= ttl
         ? normalizeSha256Hex(entry.emailHash)
         : '';
     const sysRaw = cached.systemCred && typeof cached.systemCred === 'object' ? cached.systemCred : null;
@@ -153,16 +158,29 @@ function readActiveAccountCache(home, now) {
             observedAt: Number(sysRaw.observedAt),
           }
         : null;
+    const cli = fresh(cached.cli);
+    const cliEvidence = cli && ['hook', 'statusline', 'agy-login'].includes(cached.cli.source)
+      ? { emailHash: cli, observedAt: cached.cli.observedAt, source: cached.cli.source, busy: cached.cli.busy === true }
+      : null;
     return {
       any: fresh(cached),
       desktop: fresh(cached.desktop),
       ide: fresh(cached.ide),
-      cli: fresh(cached.cli),
+      cli,
+      cliEvidence,
+      cliSession: cliEvidence && now - cliEvidence.observedAt <= CLI_SESSION_TTL_MS ? cliEvidence : null,
       systemCred,
     };
   } catch {
     return { any: '', desktop: '', ide: '', cli: '', systemCred: null };
   }
+}
+
+// A live CLI observation belongs to this surface. A saved quota account or the
+// modification time of a refreshed legacy credential cannot establish that.
+export function readRecentCliSession({ home = homedir(), now = Date.now(), allowSaved = false } = {}) {
+  const cache = readActiveAccountCache(home, now);
+  return (allowSaved ? cache.cliEvidence : cache.cliSession) || null;
 }
 
 function writeSystemCredentialAccountCache(emailHash, { home = homedir(), scopeFp = '', now = Date.now() } = {}) {
@@ -509,7 +527,7 @@ export async function readEmailFromIdeStateDb(dbPath, sqlJsModule = null) {
   if (sqlJsModule && typeof sqlJsModule.Database === 'function') {
     let db;
     try {
-      const bytes = readFileSync(dbPath);
+      const bytes = readSqliteFileWithWal(dbPath);
       db = new sqlJsModule.Database(bytes);
       const res = db.exec(IDE_STATE_AUTH_QUERY);
       const byKey = new Map((res?.[0]?.values || []).map((row) => [String(row?.[0] || ''), row?.[1]]));
@@ -539,6 +557,7 @@ export async function detectLocalActiveAccountHash({
   readSystemCredential = undefined,
   freshSystemCredential = false,
   execFileSyncFn = undefined,
+  maxCacheAgeMs = ACTIVE_CACHE_TTL_MS,
 } = {}) {
   const cleanExpected = normalizeSha256Hex(expectedEmailHash);
   const explicitHint = normalizeSha256Hex(hintEmailHash) || hashEmailSha256(hintEmail) || '';
@@ -572,22 +591,28 @@ export async function detectLocalActiveAccountHash({
     ...defaultIdeStateDbPaths({ home, platform, env }),
   ];
   const seenIdePaths = new Set();
-  let ideStateHash = '';
+  const ideDbMatches = [];
   for (const candidate of ideDbCandidates) {
     if (!candidate || seenIdePaths.has(candidate)) continue;
     seenIdePaths.add(candidate);
     const h = hashEmailSha256(await readEmailFromIdeStateDb(candidate, sqlJsModule)) || '';
     if (!h) continue;
     const mtimeMs = safeMtimeMs(candidate);
-    guiSurfaces.push({
+    const entry = {
       hash: h,
       source: 'ide-state',
       mtimeMs,
       kind: 'ide',
-    });
-    if (!ideStateHash || (cleanExpected && h === cleanExpected && ideStateHash !== cleanExpected)) {
-      ideStateHash = h;
-    }
+    };
+    guiSurfaces.push(entry);
+    ideDbMatches.push(entry);
+  }
+  let ideStateHash = '';
+  if (ideDbMatches.length > 0) {
+    const matchedIde = cleanExpected ? ideDbMatches.find((s) => s.hash === cleanExpected) : null;
+    const newestIde =
+      matchedIde || ideDbMatches.reduce((best, cur) => (cur.mtimeMs > best.mtimeMs ? cur : best), ideDbMatches[0]);
+    ideStateHash = newestIde.hash;
   }
 
   let ideHash = '';
@@ -603,11 +628,14 @@ export async function detectLocalActiveAccountHash({
     ideMtimeMs = chosen.mtimeMs;
   }
 
-  const cliInfo = readEmailFromCliTokenFile(home);
-  let cliHash = hashEmailSha256(cliInfo.email) || '';
-  let cliSource = cliHash ? 'cli-token' : '';
-  const cliMtimeMs = cliInfo.mtimeMs;
-  const cached = readActiveAccountCache(home, now);
+  const cached = readActiveAccountCache(home, now, maxCacheAgeMs);
+  // The legacy Windows slot may still identify the previous account long
+  // after a switch (#33). Until the next official login check, prefer the
+  // last direct observation within the normal, bounded account-cache TTL.
+  const cliInfo = (platform === 'win32' ? cached.cliEvidence : cached.cliSession) || readEmailFromCliTokenFile(home);
+  let cliHash = cliInfo.emailHash || hashEmailSha256(cliInfo.email) || '';
+  let cliSource = cliInfo.source || (cliHash ? 'cli-token' : '');
+  const cliMtimeMs = cliInfo.observedAt || cliInfo.mtimeMs;
 
   // Windows agy CLI (1.5+) stores its OAuth credential in Windows Credential Manager (`gemini:antigravity`)
   // instead of `~/.gemini/*oauth-token`. Fall back strictly to the live OS credential (never the saved
@@ -639,6 +667,14 @@ export async function detectLocalActiveAccountHash({
   const resolvedDesktopApp = desktopAppHash || (ideStateHash ? null : cached.desktop || null);
   const resolvedIde = ideStateHash || cached.ide || null;
   const resolvedCli = explicitHint || cliHash || cached.cli || ideHash || cached.any || null;
+  // Surface-strict hashes with zero cross-surface fallback (used by PreInvocation lock & version-gate
+  // checks so a personal login on IDE/Desktop can never exempt a locked CLI session, or vice versa).
+  const strictBySource = {
+    desktop: ideHash || cached.desktop || cached.ide || explicitHint || null,
+    desktopApp: resolvedDesktopApp,
+    ide: resolvedIde,
+    cli: explicitHint || cliHash || cached.cli || null,
+  };
 
   let primaryHash = null;
   let primarySource = 'none';
@@ -696,6 +732,7 @@ export async function detectLocalActiveAccountHash({
       ide: resolvedIde,
       cli: resolvedCli,
     },
+    strictBySource,
   };
 }
 
@@ -739,15 +776,44 @@ function pruneMapByHour(obj, minHourMs) {
   return out;
 }
 
+function mergeAttributedBuckets(list) {
+  const map = new Map();
+  for (const b of list || []) {
+    const key = `${b.hourMs}|${b.source}|${b.model}`;
+    const prev = map.get(key);
+    if (!prev) {
+      const { surface: _surface, ...clean } = b;
+      map.set(key, { ...clean });
+    } else {
+      prev.inputTokens += b.inputTokens;
+      prev.outputTokens += b.outputTokens;
+      prev.cacheReadTokens += b.cacheReadTokens;
+      prev.thinkingTokens += b.thinkingTokens;
+      prev.steps += b.steps;
+      prev.estUsd = estimateUsageUsd({
+        model: prev.model,
+        input: prev.inputTokens,
+        output: prev.outputTokens,
+        cacheRead: prev.cacheReadTokens,
+      });
+    }
+  }
+  return [...map.values()].sort(
+    (a, b) => a.hourMs - b.hourMs || a.source.localeCompare(b.source) || a.model.localeCompare(b.model),
+  );
+}
+
 /**
  * Filters aggregated hourly buckets against the member's bound Google Family email SHA-256 hash.
- * - `unbound` (no `expectedEmailHash`): passes all buckets through untouched.
+ * - `unbound` (no `expectedEmailHash`): passes all buckets through untouched (merging surface-tagged desktop buckets).
  * - `mismatch` (`activeEmailHash` present and != `expectedEmailHash`): accumulates any token/step growth
  *   since the last verified snapshot into persistent `excluded` offsets, and omits non-family buckets
  *   so non-family account usage is never uploaded.
  * - `verified` (`activeEmailHash === expectedEmailHash`): subtracts accumulated `excluded` offsets per bucket
  *   and updates `lastRaw` watermarks, so switching away and switching back within the same hour preserves
  *   exact family-only attribution.
+ * - Desktop App (`surface: 'desktopApp'`) and Antigravity 2.x IDE (`surface: 'ide'`) are attributed
+ *   independently against their own `activeBySource` slot before merging back into `source: 'desktop'`.
  */
 export function applyAccountAttributionFilter(
   rawBuckets = [],
@@ -762,10 +828,13 @@ export function applyAccountAttributionFilter(
 ) {
   const expected = normalizeSha256Hex(expectedEmailHash);
   const primaryActive = normalizeSha256Hex(activeEmailHash);
+  const hasAnySurfaceTag = (rawBuckets || []).some(
+    (b) => b && b.source === 'desktop' && (b.surface === 'desktopApp' || b.surface === 'ide'),
+  );
 
   if (!expected) {
     return {
-      buckets: rawBuckets || [],
+      buckets: hasAnySurfaceTag ? mergeAttributedBuckets(rawBuckets || []) : rawBuckets || [],
       accountStatus: 'unbound',
       pausedByMismatch: false,
       hasMismatchSource: false,
@@ -784,31 +853,71 @@ export function applyAccountAttributionFilter(
   const nextExcluded = validPrev ? pruneMapByHour(ledger.excluded, minHourMs) : {};
   const prevSynced = syncedHashes && typeof syncedHashes === 'object' ? syncedHashes : {};
 
+  // Track whether both Desktop App and 2.x IDE contributed to the same (hourMs, model) so
+  // single-surface upgrades inherit legacy `hour|desktop|model` ledger state cleanly while
+  // coexisting dual-surface hours stay strictly isolated per surface.
+  const desktopSurfaceCountByLegacyKey = new Map();
+  if (hasAnySurfaceTag) {
+    for (const b of rawBuckets || []) {
+      if (b && b.source === 'desktop' && (b.surface === 'desktopApp' || b.surface === 'ide')) {
+        const legacyKey = `${b.hourMs}|desktop|${b.model}`;
+        let sSet = desktopSurfaceCountByLegacyKey.get(legacyKey);
+        if (!sSet) {
+          sSet = new Set();
+          desktopSurfaceCountByLegacyKey.set(legacyKey, sSet);
+        }
+        sSet.add(b.surface);
+      }
+    }
+  }
+
   let hasMismatchSource = Boolean(primaryActive && primaryActive !== expected);
   const adjusted = [];
 
   for (const b of rawBuckets || []) {
-    const key = `${b.hourMs}|${b.source}|${b.model}`;
+    const hasSurface = Boolean(b.source === 'desktop' && (b.surface === 'desktopApp' || b.surface === 'ide'));
+    const legacyKey = `${b.hourMs}|${b.source}|${b.model}`;
+    const key = hasSurface ? `${b.hourMs}|${b.source}:${b.surface}|${b.model}` : legacyKey;
+    const isSingleDesktopSurface = !hasSurface || (desktopSurfaceCountByLegacyKey.get(legacyKey)?.size || 0) <= 1;
+
+    // One-time seamless migration of legacy combined `hour|desktop|model` ledger entry when only 1 surface exists.
+    if (hasSurface && isSingleDesktopSurface && validPrev && !nextLastRaw[key] && nextLastRaw[legacyKey]) {
+      nextLastRaw[key] = nextLastRaw[legacyKey];
+      if (nextExcluded[legacyKey] && !nextExcluded[key]) {
+        nextExcluded[key] = nextExcluded[legacyKey];
+      }
+      delete nextLastRaw[legacyKey];
+      delete nextExcluded[legacyKey];
+    }
+
     const cur = makeRawSnap(b);
-    const sourceActive = normalizeSha256Hex(
-      activeBySource && typeof activeBySource === 'object' && b.source in activeBySource
-        ? activeBySource[b.source]
-        : primaryActive,
-    );
+    let rawSourceActive = primaryActive;
+    if (activeBySource && typeof activeBySource === 'object') {
+      if (hasSurface) {
+        const surfaceHash = normalizeSha256Hex(activeBySource[b.surface]);
+        const desktopFallback = normalizeSha256Hex(activeBySource.desktop);
+        rawSourceActive = surfaceHash || desktopFallback || primaryActive;
+      } else if (b.source in activeBySource) {
+        rawSourceActive = activeBySource[b.source];
+      }
+    }
+    const sourceActive = normalizeSha256Hex(rawSourceActive);
 
     if (sourceActive && sourceActive !== expected) {
       hasMismatchSource = true;
+      const syncedFallback = isSingleDesktopSurface
+        ? parseFingerprintSnap(prevSynced[legacyKey])
+        : { in: 0, out: 0, cache: 0, think: 0, steps: 0 };
       if (!validPrev) {
-        const syncedSnap = parseFingerprintSnap(prevSynced[key]);
         nextExcluded[key] = {
-          in: Math.max(0, cur.in - syncedSnap.in),
-          out: Math.max(0, cur.out - syncedSnap.out),
-          cache: Math.max(0, cur.cache - syncedSnap.cache),
-          think: Math.max(0, cur.think - syncedSnap.think),
-          steps: Math.max(0, cur.steps - syncedSnap.steps),
+          in: Math.max(0, cur.in - syncedFallback.in),
+          out: Math.max(0, cur.out - syncedFallback.out),
+          cache: Math.max(0, cur.cache - syncedFallback.cache),
+          think: Math.max(0, cur.think - syncedFallback.think),
+          steps: Math.max(0, cur.steps - syncedFallback.steps),
         };
       } else {
-        const prev = nextLastRaw[key] || parseFingerprintSnap(prevSynced[key]);
+        const prev = nextLastRaw[key] || syncedFallback;
         const ex = nextExcluded[key] || { in: 0, out: 0, cache: 0, think: 0, steps: 0 };
         nextExcluded[key] = {
           in: ex.in + Math.max(0, cur.in - prev.in),
@@ -850,6 +959,8 @@ export function applyAccountAttributionFilter(
     });
   }
 
+  const finalBuckets = hasAnySurfaceTag ? mergeAttributedBuckets(adjusted) : adjusted;
+
   let accountStatus = 'unknown';
   let pausedByMismatch = false;
   if (primaryActive) {
@@ -862,7 +973,7 @@ export function applyAccountAttributionFilter(
   }
 
   return {
-    buckets: adjusted,
+    buckets: finalBuckets,
     accountStatus,
     pausedByMismatch,
     hasMismatchSource,

@@ -2,6 +2,8 @@
 // family percentage share resolution, and pricing-weighted weekly pool attribution.
 
 import { normalizeModelName } from '../../../core/src/protobuf.mjs';
+import { QUOTA_STALE_MS, QUOTA_WINDOWS, normalizeQuotaSource } from '../../../core/src/quota-windows.mjs';
+import { runBatchRead } from '../http-utils.mjs';
 import { assessQuotaWindows } from '../usage-coverage.mjs';
 import { normalizeUnlimitedQuotaPools } from './caps-lock.mjs';
 import { computeBucketCostParts, DAY_MS, HOUR_MS, roundPct, roundQuotaDisplayPct, roundUsd } from './pricing-format.mjs';
@@ -19,31 +21,22 @@ export function normalizePlanTierLabel(raw) {
 }
 
 function parseQuotaPct(bucket, directPct) {
-  if (directPct !== undefined && directPct !== null && directPct !== '') {
-    const n = Number(directPct);
-    if (Number.isFinite(n)) return Math.round(Math.max(0, Math.min(100, n)) * 10) / 10;
-  }
-  if (!bucket || typeof bucket !== 'object' || bucket.disabled === true) return null;
-  if (bucket.remainingPct !== undefined && bucket.remainingPct !== null && bucket.remainingPct !== '') {
-    const n = Number(bucket.remainingPct);
-    if (Number.isFinite(n)) return Math.round(Math.max(0, Math.min(100, n)) * 10) / 10;
-  }
-  const frac = bucket.remainingFraction ?? bucket.remaining_fraction ?? bucket.remaining;
-  if (frac !== undefined && frac !== null && frac !== '') {
-    const f = Number(frac);
-    if (Number.isFinite(f)) {
-      const pct = f > 1 && f <= 100 ? f : f * 100;
-      return Math.round(Math.max(0, Math.min(100, pct)) * 10) / 10;
-    }
-  }
-  return null;
+  if (bucket?.disabled) return null;
+  const pct = directPct ?? bucket?.remainingPct;
+  const fraction = bucket?.remainingFraction ?? bucket?.remaining_fraction;
+  const value = pct ?? fraction ?? bucket?.remaining;
+  if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) return null;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n < 0 || n > 100 || (pct == null && fraction != null && n > 1)) return null;
+  // Only the legacy "remaining" field accepts either a fraction or a percentage.
+  return Math.round((pct != null || n > 1 ? n : n * 100) * 10) / 10;
 }
 
 function parseQuotaResetAt(bucket, directReset) {
   const raw = directReset ?? bucket?.resetAt ?? bucket?.reset_ts ?? bucket?.resetTime ?? bucket?.reset_time ?? null;
   if (raw === null || raw === undefined || raw === '') return null;
   const ms = typeof raw === 'number' ? raw : Date.parse(String(raw));
-  if (!Number.isFinite(ms) || ms <= QUOTA_EPOCH_SENTINEL_MS) return null;
+  if (!Number.isFinite(ms) || ms <= QUOTA_EPOCH_SENTINEL_MS || ms > 8.64e15) return null;
   return Math.round(ms);
 }
 
@@ -74,15 +67,14 @@ export function normalizeSubscriptionQuotaPayload(raw, now = Date.now()) {
   }
 
   const rawObs = Number(raw.observedAt ?? raw.updatedAt ?? now);
-  const maxFutureObs = now + 5 * 60_000;
+  const maxFutureObs = now + 60_000;
   const observedAt = Number.isFinite(rawObs) && rawObs > QUOTA_EPOCH_SENTINEL_MS
     ? Math.min(Math.round(rawObs), maxFutureObs)
     : now;
   const planTier = normalizePlanTierLabel(raw.planTier ?? raw.plan_tier ?? raw.tier ?? '');
   const accountLabel = String(raw.accountLabel ?? raw.account_label ?? raw.maskedEmail ?? '').trim().slice(0, 48);
-  const source = String(raw.source || 'sync').trim().slice(0, 24) || 'sync';
-
-  return {
+  const source = raw.source === 'manual' ? 'manual' : normalizeQuotaSource(raw.source);
+  const result = {
     planTier,
     accountLabel,
     source,
@@ -95,7 +87,19 @@ export function normalizeSubscriptionQuotaPayload(raw, now = Date.now()) {
     thirdParty5hResetAt,
     thirdPartyWeeklyPct,
     thirdPartyWeeklyResetAt,
+    windowObservedAt: {},
+    windowSource: {},
   };
+  for (const { id, field } of QUOTA_WINDOWS) {
+    if (result[field + 'Pct'] == null) continue;
+    const bucket = b[id] || b[field];
+    const at = Number(bucket?.observedAt);
+    result.windowObservedAt[id] = Number.isFinite(at) && at > QUOTA_EPOCH_SENTINEL_MS
+      ? Math.min(observedAt, Math.round(at)) : observedAt;
+    result.windowSource[id] = normalizeQuotaSource(bucket?.source || source);
+  }
+  result.observedAt = Math.max(...Object.values(result.windowObservedAt));
+  return result;
 }
 
 function evalQuotaFamily(pct5hRaw, reset5hRaw, pctWkRaw, resetWkRaw, now) {
@@ -164,7 +168,7 @@ export function evaluateSubscriptionQuotaRow(row, now = Date.now()) {
 
   const observedAt = Number(row.observed_at) || Number(row.updated_at) || null;
   const updatedAt = Number(row.updated_at) || observedAt;
-  const stale = Boolean(observedAt && now - observedAt > 2 * HOUR_MS);
+  const stale = Boolean(observedAt && now - observedAt > QUOTA_STALE_MS);
 
   const statuses = [gemini.status, thirdParty.status];
   let status = 'ok';
@@ -221,13 +225,18 @@ function pickConsensusPlanTier(masterRow, memberEntries) {
   return best;
 }
 
-function filterOutlierCandidates(list, { now, poolKey = '' }) {
+function filterOutlierCandidates(list, { now, poolKey = '', rawFullResets = [] }) {
   const outliers = [];
-  if (!Array.isArray(list) || list.length < 2) {
-    return { kept: list || [], outliers };
+  const hasFullResets = Array.isArray(rawFullResets) && rawFullResets.length > 0;
+  if (!Array.isArray(list) || (list.length < 2 && !hasFullResets)) {
+    return { kept: list || [], outliers, allRejectedByFullReset: false, fullResetRef: null };
   }
   const freshMasters = list.filter((c) => c.isMaster && c.observedAt > 0 && now - c.observedAt <= 60 * 60_000);
+  const freshFullMasters = hasFullResets
+    ? rawFullResets.filter((m) => m.isMaster && m.observedAt > 0 && now - m.observedAt <= 60 * 60_000)
+    : [];
   const kept = [];
+  let fullResetRef = null;
   for (const c of list) {
     if (c.isMaster) {
       kept.push(c);
@@ -258,7 +267,8 @@ function filterOutlierCandidates(list, { now, poolKey = '' }) {
         Math.abs(p.observedAt - c.observedAt) <= 15 * 60_000 &&
         p.effPct - c.effPct >= 25,
     );
-    if (corroboratingPeers.length >= 2) {
+    const distinctCorrPeers = new Set(corroboratingPeers.map((p) => p.memberId || p.memberName || ''));
+    if (distinctCorrPeers.size >= 2) {
       const medianRef = corroboratingPeers.map((p) => p.effPct).sort((a, b) => a - b)[Math.floor(corroboratingPeers.length / 2)];
       outliers.push({
         poolKey,
@@ -271,17 +281,85 @@ function filterOutlierCandidates(list, { now, poolKey = '' }) {
       });
       continue;
     }
+    // 3. Fresh resetless-100% guard: after Google resets a pool, Master / peers observe
+    //    `{ pct: 100, resetAt: null }` (so they are NOT in `activeFuture`). A non-manager
+    //    observing AT OR AFTER that resetless 100% cannot hijack it straight down by >= 25% within
+    //    10m/15m — even if an honest peer already activated the new resetAt window (making the
+    //    cluster authoritative). Strictly older member drops still preserve the <=5m race guard.
+    if (hasFullResets && c.effPct <= 75) {
+      const conflictingMasterFull = freshFullMasters.find(
+        (m) =>
+          c.observedAt >= m.observedAt &&
+          c.observedAt <= m.observedAt + 10 * 60_000 &&
+          m.effPct - c.effPct >= 25,
+      );
+      if (conflictingMasterFull) {
+        outliers.push({
+          poolKey,
+          memberId: c.memberId,
+          memberName: c.memberName,
+          claimedPct: roundPct(c.effPct),
+          referencePct: roundPct(conflictingMasterFull.effPct),
+          referenceSource: 'master',
+          reason: 'post-reset-drop-spoof',
+          observedAt: c.observedAt,
+        });
+        if (!fullResetRef || (!fullResetRef.isMaster && conflictingMasterFull.isMaster) || conflictingMasterFull.observedAt > fullResetRef.observedAt) {
+          fullResetRef = conflictingMasterFull;
+        }
+        continue;
+      }
+      const corroboratingPeersFull = rawFullResets.filter(
+        (p) =>
+          p.memberId !== c.memberId &&
+          c.observedAt >= p.observedAt &&
+          c.observedAt <= p.observedAt + 15 * 60_000 &&
+          p.effPct - c.effPct >= 25,
+      );
+      const distinctFullPeerKeys = new Set(corroboratingPeersFull.map((p) => p.memberId || p.memberName || ''));
+      if (distinctFullPeerKeys.size >= 2) {
+        corroboratingPeersFull.sort((a, b) => b.observedAt - a.observedAt);
+        const refPeer = corroboratingPeersFull[0];
+        outliers.push({
+          poolKey,
+          memberId: c.memberId,
+          memberName: c.memberName,
+          claimedPct: roundPct(c.effPct),
+          referencePct: roundPct(refPeer.effPct),
+          referenceSource: 'peers',
+          reason: 'post-reset-drop-spoof',
+          observedAt: c.observedAt,
+        });
+        if (!fullResetRef || (!fullResetRef.isMaster && refPeer.observedAt > fullResetRef.observedAt)) {
+          fullResetRef = refPeer;
+        }
+        continue;
+      }
+    }
     kept.push(c);
   }
-  return { kept: kept.length > 0 ? kept : list, outliers };
+  return {
+    kept: kept.length > 0 ? kept : list,
+    allRejectedByFullReset: kept.length === 0 && Boolean(fullResetRef),
+    fullResetRef,
+    outliers,
+  };
 }
 
 function reconcileQuotaBucket(candidates, { now, maxAgeMs, poolKey = '' }) {
   const valid = candidates.filter((c) => c.pct !== null && c.pct !== undefined && Number.isFinite(Number(c.pct)));
   if (valid.length === 0) return { pct: null, resetAt: null, winner: null, outliers: [] };
 
-  const fresh = valid.filter((c) => c.observedAt > 0 && now - c.observedAt <= maxAgeMs);
-  const pool = fresh.length > 0 ? fresh : valid;
+  // Age can break ties within a reset window, but cannot make a single device
+  // authoritative for a different reset time.
+  const confirmed = valid.filter(c => c.verified);
+  const preferred = confirmed.length ? confirmed : valid;
+  const history = preferred.filter(c => c.observedAt > 0 && now - c.observedAt <= maxAgeMs);
+  const pool = history.length ? history : preferred;
+  const currentOrHistory = entries => {
+    const current = entries.filter(c => c.observedAt > 0 && now - c.observedAt <= QUOTA_STALE_MS);
+    return current.length ? current : entries;
+  };
 
   const annotated = pool.map((c) => {
     const rawReset = c.resetAt && Number(c.resetAt) > QUOTA_EPOCH_SENTINEL_MS ? Number(c.resetAt) : null;
@@ -298,46 +376,205 @@ function reconcileQuotaBucket(candidates, { now, maxAgeMs, poolKey = '' }) {
 
   const activeFuture = annotated.filter((c) => c.isActiveFuture);
   if (activeFuture.length > 0) {
-    // Pick the active window observed most recently (breaking ties by master priority then later reset),
-    // reject physically impossible low-remaining outliers against fresh master/peer consensus,
-    // then reconcile monotonically (minimum remaining %) across valid observations in that same reset window (±10 min).
-    const newest = [...activeFuture].sort((a, b) => {
+    // Cluster unexpired observations by reset window (±10 min), seeding clusters with master / most-recent
+    // entries first so a solitary non-manager cannot hijack the active window by shifting resetAt > 10m.
+    const sortedForClusters = [...activeFuture].sort((a, b) => {
+      if (a.isMaster !== b.isMaster) return a.isMaster ? -1 : 1;
+      if (b.observedAt !== a.observedAt) return b.observedAt - a.observedAt;
+      return b.rawReset - a.rawReset;
+    });
+    const clusters = [];
+    for (const c of sortedForClusters) {
+      let match = null;
+      for (const cl of clusters) {
+        if (Math.abs(c.rawReset - cl.anchorReset) <= 10 * 60_000) {
+          match = cl;
+          break;
+        }
+      }
+      if (match) {
+        match.items.push(c);
+      } else {
+        clusters.push({ anchorReset: c.rawReset, items: [c] });
+      }
+    }
+    const annotatedClusters = clusters.map((cl) => {
+      const memberKeys = new Set(cl.items.map((x) => x.memberId || (x.isMaster ? '__master__' : x.memberName || '')));
+      const masters = cl.items.filter((x) => x.isMaster);
+      const hasMaster = masters.length > 0;
+      const latestMasterObservedAt = hasMaster ? Math.max(...masters.map((x) => x.observedAt || 0)) : 0;
+      const hasFreshMaster = hasMaster && latestMasterObservedAt > 0 && now - latestMasterObservedAt <= 60 * 60_000;
+      const latestObservedAt = Math.max(...cl.items.map((x) => x.observedAt || 0));
+      const latestReset = Math.max(...cl.items.map((x) => x.rawReset || 0));
+      const distinctMembers = memberKeys.size;
+      return {
+        ...cl,
+        hasMaster,
+        hasFreshMaster,
+        latestMasterObservedAt,
+        latestObservedAt,
+        latestReset,
+        distinctMembers,
+        authoritative: hasMaster || distinctMembers >= 2,
+      };
+    });
+
+    const authoritativeClusters = annotatedClusters.filter((cl) => cl.authoritative);
+    const eligibleClusters = authoritativeClusters.length > 0 ? authoritativeClusters : annotatedClusters;
+    const masterClusters = eligibleClusters
+      .filter((cl) => cl.hasMaster)
+      .sort((a, b) => {
+        if (a.hasFreshMaster !== b.hasFreshMaster) return a.hasFreshMaster ? -1 : 1;
+        if (b.latestMasterObservedAt !== a.latestMasterObservedAt) return b.latestMasterObservedAt - a.latestMasterObservedAt;
+        if (b.latestObservedAt !== a.latestObservedAt) return b.latestObservedAt - a.latestObservedAt;
+        return b.latestReset - a.latestReset;
+      });
+    const peerClusters = eligibleClusters
+      .filter((cl) => !cl.hasMaster)
+      .sort((a, b) => {
+        if (b.latestObservedAt !== a.latestObservedAt) return b.latestObservedAt - a.latestObservedAt;
+        if (b.distinctMembers !== a.distinctMembers) return b.distinctMembers - a.distinctMembers;
+        return b.latestReset - a.latestReset;
+      });
+    let winningCluster;
+    if (masterClusters.length === 0) {
+      winningCluster = peerClusters[0];
+    } else {
+      const bestMaster = masterClusters[0];
+      // 2+ distinct corroborating peers observed >15m strictly AFTER master's latest observation
+      // may supersede master (consistent with rawFullResets so a real early reset never snaps back).
+      const supersedingPeerCluster = peerClusters.find((pCl) => {
+        const newerPeerKeys = new Set(
+          pCl.items
+            .filter((x) => !x.isMaster && x.observedAt > bestMaster.latestMasterObservedAt + 15 * 60_000)
+            .map((x) => x.memberId || x.memberName || ''),
+        );
+        return newerPeerKeys.size >= 2;
+      });
+      winningCluster = supersedingPeerCluster || bestMaster;
+    }
+    const rawFullResets = annotated.filter((c) => !c.rawReset && c.effPct >= 99.5);
+    const sameWindowRaw = currentOrHistory(winningCluster.items);
+    const {
+      kept: sameWindow,
+      outliers,
+      allRejectedByFullReset,
+      fullResetRef,
+    } = filterOutlierCandidates(sameWindowRaw, {
+      now,
+      poolKey,
+      rawFullResets: winningCluster.hasMaster ? [] : rawFullResets,
+    });
+    if (allRejectedByFullReset && fullResetRef) {
+      return { pct: fullResetRef.effPct, resetAt: null, winner: fullResetRef, outliers };
+    }
+    const newest = [...sameWindow].sort((a, b) => {
       if (b.observedAt !== a.observedAt) return b.observedAt - a.observedAt;
       if (a.isMaster !== b.isMaster) return a.isMaster ? -1 : 1;
       return b.rawReset - a.rawReset;
     })[0];
-    // Early-reset guard: when Google resets a pool ahead of an older cached `resetAt` and returns
-    // 100% without a `resetTime`, a strictly newer full-reset observation supersedes the stale
-    // unexpired active window (while still ignoring <=5m/<=15m propagation races).
-    const freshFullResets = annotated.filter(
-      (c) =>
-        !c.rawReset &&
-        c.effPct >= 99.5 &&
-        c.observedAt >
-          newest.observedAt + (c.isMaster || (c.memberId && c.memberId === newest.memberId) ? 5 * 60_000 : 15 * 60_000),
-    );
-    if (freshFullResets.length > 0) {
-      freshFullResets.sort((a, b) => {
-        if (b.observedAt !== a.observedAt) return b.observedAt - a.observedAt;
-        if (a.isMaster !== b.isMaster) return a.isMaster ? -1 : 1;
-        return 0;
-      });
-      const winner = freshFullResets[0];
-      return { pct: winner.effPct, resetAt: null, winner, outliers: [] };
-    }
-    const sameWindowRaw = activeFuture.filter((c) => Math.abs(c.rawReset - newest.rawReset) <= 10 * 60_000);
-    const { kept: sameWindow, outliers } = filterOutlierCandidates(sameWindowRaw, { now, poolKey });
     sameWindow.sort((a, b) => {
       if (Math.abs(a.effPct - b.effPct) > 0.5) return a.effPct - b.effPct;
       if (b.observedAt !== a.observedAt) return b.observedAt - a.observedAt;
       if (a.isMaster !== b.isMaster) return a.isMaster ? -1 : 1;
       return b.rawReset - a.rawReset;
     });
-    const winner = sameWindow[0];
-    return { pct: winner.effPct, resetAt: winner.rawReset, winner, outliers };
+    const windowWinner = sameWindow[0];
+
+    // Record high-severity outlier ONLY when a solitary non-manager submits a shifted resetAt with
+    // materially different remaining % against a FRESH & proximate master or peer-consensus window
+    // (never firing false tamper alarms against a hours-old stale master or stale cached member row).
+    if (winningCluster.authoritative) {
+      const refSource = winningCluster.hasMaster ? 'master' : 'peers';
+      const refPct = windowWinner.effPct;
+      for (const cl of annotatedClusters) {
+        if (cl === winningCluster || cl.authoritative) continue;
+        for (const c of cl.items) {
+          if (c.isMaster) continue;
+          if (Math.abs(c.effPct - refPct) < 15) continue;
+          const isProximateConflict = winningCluster.hasMaster
+            ? winningCluster.hasFreshMaster && Math.abs(c.observedAt - winningCluster.latestMasterObservedAt) <= 10 * 60_000
+            : new Set(
+                winningCluster.items
+                  .filter((p) => p.memberId !== c.memberId && Math.abs(p.observedAt - c.observedAt) <= 15 * 60_000)
+                  .map((p) => p.memberId || p.memberName || ''),
+              ).size >= 2;
+          if (isProximateConflict) {
+            outliers.push({
+              poolKey,
+              memberId: c.memberId,
+              memberName: c.memberName,
+              claimedPct: roundPct(c.effPct),
+              referencePct: roundPct(refPct),
+              referenceSource: refSource,
+              reason: 'reset-window-mismatch',
+              observedAt: c.observedAt,
+            });
+          }
+        }
+      }
+    }
+
+    // Early-reset guard: when Google resets a pool ahead of an older cached `resetAt` and returns
+    // 100% without a `resetTime`, accept only from master (>5m), 2+ corroborating peers (>15m and
+    // not contradicted by a fresh master), or the sole member of a non-authoritative 1-member cluster.
+    if (rawFullResets.length > 0) {
+      const masterFullResets = rawFullResets.filter(
+        (c) => c.isMaster && c.observedAt > newest.observedAt + 5 * 60_000,
+      );
+      if (masterFullResets.length > 0) {
+        masterFullResets.sort((a, b) => b.observedAt - a.observedAt);
+        return { pct: masterFullResets[0].effPct, resetAt: null, winner: masterFullResets[0], outliers };
+      }
+
+      const peerFullResets = rawFullResets.filter(
+        (c) => !c.isMaster && c.observedAt > newest.observedAt + 15 * 60_000,
+      );
+      const distinctPeerFull = new Set(peerFullResets.map((c) => c.memberId || c.memberName || ''));
+      const freshMasterBlocksEarlyReset =
+        winningCluster.hasFreshMaster &&
+        peerFullResets.every((c) => c.observedAt <= winningCluster.latestMasterObservedAt + 15 * 60_000);
+      if (distinctPeerFull.size >= 2 && !freshMasterBlocksEarlyReset) {
+        peerFullResets.sort((a, b) => b.observedAt - a.observedAt);
+        return { pct: peerFullResets[0].effPct, resetAt: null, winner: peerFullResets[0], outliers };
+      }
+
+      if (!winningCluster.authoritative && winningCluster.distinctMembers === 1) {
+        const soleFullResets = rawFullResets.filter(
+          (c) => c.memberId && c.memberId === newest.memberId && c.observedAt > newest.observedAt + 5 * 60_000,
+        );
+        if (soleFullResets.length > 0) {
+          soleFullResets.sort((a, b) => b.observedAt - a.observedAt);
+          return { pct: soleFullResets[0].effPct, resetAt: null, winner: soleFullResets[0], outliers };
+        }
+      }
+
+      if (winningCluster.hasFreshMaster) {
+        for (const c of rawFullResets) {
+          if (c.isMaster) continue;
+          if (
+            Math.abs(c.observedAt - winningCluster.latestMasterObservedAt) <= 10 * 60_000 &&
+            c.effPct - windowWinner.effPct >= 25
+          ) {
+            outliers.push({
+              poolKey,
+              memberId: c.memberId,
+              memberName: c.memberName,
+              claimedPct: roundPct(c.effPct),
+              referencePct: roundPct(windowWinner.effPct),
+              referenceSource: 'master',
+              reason: 'early-reset-spoof',
+              observedAt: c.observedAt,
+            });
+          }
+        }
+      }
+    }
+
+    return { pct: windowWinner.effPct, resetAt: windowWinner.rawReset, winner: windowWinner, outliers };
   }
 
-  const { kept: filtered, outliers } = filterOutlierCandidates(annotated, { now, poolKey });
+  const { kept: filtered, outliers } = filterOutlierCandidates(currentOrHistory(annotated), { now, poolKey });
   filtered.sort((a, b) => {
     const dt = Math.abs(b.observedAt - a.observedAt);
     if (dt <= 15 * 60_000 && Math.abs(a.effPct - b.effPct) > 0.5) return a.effPct - b.effPct;
@@ -393,20 +630,14 @@ export function reconcileFamilySubscriptionQuota(allRows = [], membersRaw = [], 
     }
   }
 
-  const isManualMaster = Boolean(masterRow && masterRow.source === 'manual');
-  const manualCutoffMs = isManualMaster ? Number(masterRow.updated_at || masterRow.observed_at || 0) : 0;
-  const postManualMembers = isManualMaster
-    ? eligibleMembers.filter((e) => e.observedAt > manualCutoffMs)
-    : eligibleMembers;
-
-  const authPlanTier = pickConsensusPlanTier(masterRow, postManualMembers);
+  const authPlanTier = pickConsensusPlanTier(masterRow, eligibleMembers);
   const tierAlignedMembers = authPlanTier
-    ? postManualMembers.filter((e) => {
+    ? eligibleMembers.filter((e) => {
         if (e.isMaster) return true;
         const mt = normalizePlanTierLabel(e.row?.plan_tier || '');
         return !mt || mt === authPlanTier;
       })
-    : postManualMembers;
+    : eligibleMembers;
 
   const allSources = [];
   if (masterRow) {
@@ -422,10 +653,6 @@ export function reconcileFamilySubscriptionQuota(allRows = [], membersRaw = [], 
     });
   }
   for (const e of tierAlignedMembers) {
-    // Avoid double-counting the manager's own older `member:<mgr>` row when `scope='master'` is already newer.
-    if (masterRow && (e.isMaster || e.member.id === masterRow.member_id) && e.observedAt <= Number(masterRow.observed_at || masterRow.updated_at || 0)) {
-      continue;
-    }
     allSources.push({
       row: e.row,
       isMaster: e.isMaster,
@@ -445,11 +672,13 @@ export function reconcileFamilySubscriptionQuota(allRows = [], membersRaw = [], 
     };
   }
 
-  const buildCands = (pctField, resetField) =>
-    allSources.map((s) => ({
-      pct: s.row[pctField],
-      resetAt: s.row[resetField],
-      observedAt: s.observedAt,
+  const buildCands = (column) => {
+    const candidates = allSources.map((s) => ({
+      pct: s.row[column + '_pct'],
+      resetAt: s.row[column + '_reset_at'],
+      observedAt: Number(s.row[column + '_observed_at']) || s.observedAt,
+      provider: s.row[column + '_provider'] || (s.source === 'manual' ? 'manual' : normalizeQuotaSource(s.source)),
+      verified: s.row[column + '_verified'] == null ? s.source !== 'sync-unbound' : Boolean(s.row[column + '_verified']),
       updatedAt: s.updatedAt,
       isMaster: s.isMaster,
       memberId: s.memberId,
@@ -457,11 +686,22 @@ export function reconcileFamilySubscriptionQuota(allRows = [], membersRaw = [], 
       role: s.role,
       source: s.source,
     }));
+    // A partial manual correction or duplicate manager upload applies to this
+    // window only. A newer Gemini timestamp must never hide a member's Claude data.
+    const master = masterRow && candidates[0];
+    if (master?.pct == null) return candidates;
+    return candidates.filter(c =>
+      c === master || c.observedAt > master.observedAt ||
+      (master.provider !== 'manual' && !c.isMaster && c.memberId !== master.memberId));
+  };
 
-  const g5 = reconcileQuotaBucket(buildCands('gemini_5h_pct', 'gemini_5h_reset_at'), { now, maxAgeMs: 12 * HOUR_MS, poolKey: 'gemini-5h' });
-  const gw = reconcileQuotaBucket(buildCands('gemini_weekly_pct', 'gemini_weekly_reset_at'), { now, maxAgeMs: 7 * DAY_MS, poolKey: 'gemini-weekly' });
-  const c5 = reconcileQuotaBucket(buildCands('third_party_5h_pct', 'third_party_5h_reset_at'), { now, maxAgeMs: 12 * HOUR_MS, poolKey: '3p-5h' });
-  const cw = reconcileQuotaBucket(buildCands('third_party_weekly_pct', 'third_party_weekly_reset_at'), { now, maxAgeMs: 7 * DAY_MS, poolKey: '3p-weekly' });
+  const byWindow = Object.fromEntries(QUOTA_WINDOWS.map(({id, column}) => [
+    id, reconcileQuotaBucket(buildCands(column), { now, maxAgeMs: id.endsWith('5h') ? 12 * HOUR_MS : 7 * DAY_MS, poolKey: id }),
+  ]));
+  const { 'gemini-5h': g5, 'gemini-weekly': gw, '3p-5h': c5, '3p-weekly': cw } = byWindow;
+  const windowInfo = get => Object.fromEntries(Object.entries(byWindow)
+    .filter(([, result]) => result.winner)
+    .map(([id, result]) => [id, get(result.winner)]));
   const outliers = [...(g5.outliers || []), ...(gw.outliers || []), ...(c5.outliers || []), ...(cw.outliers || [])];
 
   const winners = [g5.winner, gw.winner, c5.winner, cw.winner].filter(Boolean);
@@ -517,8 +757,10 @@ export function reconcileFamilySubscriptionQuota(allRows = [], membersRaw = [], 
     masterSubscriptionQuota: {
       ...evaluated,
       syncMode,
-      windowObservedAt: { 'gemini-5h': g5.winner?.observedAt, 'gemini-weekly': gw.winner?.observedAt,
-        '3p-5h': c5.winner?.observedAt, '3p-weekly': cw.winner?.observedAt },
+      windowObservedAt: windowInfo(w => w.observedAt),
+      windowSource: windowInfo(w => w.provider),
+      windowVerified: windowInfo(w => w.verified),
+      windowStale: windowInfo(w => now - w.observedAt > QUOTA_STALE_MS),
       contributorCount: contributors.length,
       contributors: contributors.map((c) => ({ name: c.name, role: c.role, observedAt: c.observedAt })),
       latestContributorName: contributors[0]?.name || '',
@@ -530,13 +772,16 @@ export function reconcileFamilySubscriptionQuota(allRows = [], membersRaw = [], 
 
 export async function loadMasterSubscriptionQuota(db, now = Date.now(), membersRaw = null) {
   try {
-    const rows = await db.all('SELECT * FROM subscription_quotas');
-    const members =
-      Array.isArray(membersRaw)
-        ? membersRaw
-        : await db.all(
-            'SELECT id, name, role, expected_email_hash, email_address, email_hint, last_account_status, active FROM members WHERE active = 1',
-          );
+    if (Array.isArray(membersRaw)) {
+      const rows = await db.all('SELECT * FROM subscription_quotas');
+      return reconcileFamilySubscriptionQuota(rows || [], membersRaw, now).masterSubscriptionQuota;
+    }
+    const [rows, members] = await runBatchRead(db, [
+      { sql: 'SELECT * FROM subscription_quotas', optional: true },
+      {
+        sql: 'SELECT id, name, role, expected_email_hash, email_address, email_hint, last_account_status, active FROM members WHERE active = 1',
+      },
+    ]);
     return reconcileFamilySubscriptionQuota(rows || [], members || [], now).masterSubscriptionQuota;
   } catch {
     return evaluateSubscriptionQuotaRow(null, now);
@@ -545,18 +790,22 @@ export async function loadMasterSubscriptionQuota(db, now = Date.now(), membersR
 
 export async function loadAllSubscriptionQuotas(db, now = Date.now(), membersRaw = null) {
   try {
-    const rows = await db.all('SELECT * FROM subscription_quotas');
-    const members =
-      Array.isArray(membersRaw)
-        ? membersRaw
-        : await db.all(
-            'SELECT id, name, role, expected_email_hash, email_address, email_hint, last_account_status, active FROM members WHERE active = 1',
-          );
+    if (Array.isArray(membersRaw)) {
+      const rows = await db.all('SELECT * FROM subscription_quotas');
+      return reconcileFamilySubscriptionQuota(rows || [], membersRaw, now);
+    }
+    const [rows, members] = await runBatchRead(db, [
+      { sql: 'SELECT * FROM subscription_quotas', optional: true },
+      {
+        sql: 'SELECT id, name, role, expected_email_hash, email_address, email_hint, last_account_status, active FROM members WHERE active = 1',
+      },
+    ]);
     return reconcileFamilySubscriptionQuota(rows || [], members || [], now);
   } catch {
     return {
       masterSubscriptionQuota: evaluateSubscriptionQuotaRow(null, now),
       memberQuotasById: new Map(),
+      outliers: [],
     };
   }
 }
@@ -1003,8 +1252,8 @@ export function computeSubscriptionQuotaAllocation({
       ...(uMeta?.unattributedSuspected ? { unattributedSuspected: true } : {}),
     };
   });
-  const active = members.length > 0 && quotaWindows.length > 0;
   const weekly = ['gemini-weekly', '3p-weekly'].map((key) => windows[key]?.info).filter(Boolean);
+  const active = members.length > 0 && weekly.length > 0;
   const limitedWeekly = weekly.filter((w) => !unlimitedPools.has(poolKeyByWindow[w.pool]));
   const weeklyWaitingForDevices = limitedWeekly.some((w) => w.reason === 'coverage');
   const primary = [...weekly].sort((a, b) => a.remainingPct - b.remainingPct || a.resetAt - b.resetAt)[0];
@@ -1053,9 +1302,15 @@ export function computeSubscriptionQuotaAllocation({
       const basis = denom.usd > 0 ? 'usd' : denom.tokens > 0 ? 'tokens' : 'steps';
       const hasUsage = denom[basis] > 0;
       const unattributedEmpty = consumed > 0 && !hasUsage;
-      const provisional = Boolean(consumed > 0 && (info.status === 'pending' || uMeta.unattributedSuspected));
+      // Age is based on the latest measurement, not the last drop used for coverage.
+      const quotaStale = Boolean(masterSubscriptionQuota.windowStale?.[key] ?? masterSubscriptionQuota.stale);
+      const quotaVerified = masterSubscriptionQuota.windowVerified?.[key] !== false;
+      const needsReading = consumed > 0 && (quotaStale || !quotaVerified);
+      const provisional = needsReading || Boolean(consumed > 0 && (info.status === 'pending' || uMeta.unattributedSuspected));
       const pendingReason = unlimited
         ? null
+        : needsReading
+          ? (quotaStale ? 'stale-quota' : 'unverified-quota')
         : uMeta.unattributedSuspected
           ? (info.reason === 'no-matching-usage' ? 'no-matching-usage' : 'unattributed')
           : info.reason || null;
@@ -1072,7 +1327,7 @@ export function computeSubscriptionQuotaAllocation({
       const warnThreshold = Number(settings.warnPct) || 80;
       const status = unlimited
         ? 'ok'
-        : unattributedEmpty
+        : needsReading || unattributedEmpty
         ? 'pending'
         : isZeroQuota
           ? (rawMemberPoolPct > 0 || memberUsage.steps > 0 || memberUsage.usd > 0 ? 'over' : 'ok')
@@ -1085,7 +1340,7 @@ export function computeSubscriptionQuotaAllocation({
       return { available: true, poolKey, quotaPct, isAutoQuota, unlimited, poolRemainingPct: info.remainingPct, poolConsumedPct: consumed,
         attributedConsumedPct: attributedConsumed, unattributedPct: uMeta.unattributedPct, pendingCoveragePct: uMeta.pendingCoveragePct,
         unattributedSuspected: uMeta.unattributedSuspected,
-        pendingReason, cycleStartMs: info.cycleStartMs, resetAt: info.resetAt, resetInMs: info.resetAt ? Math.max(0, info.resetAt - now) : null,
+        quotaStale, quotaVerified, pendingReason, cycleStartMs: info.cycleStartMs, resetAt: info.resetAt, resetInMs: info.resetAt ? Math.max(0, info.resetAt - now) : null,
         memberPoolPct, quotaUsedPct: unlimited ? null : quotaUsedPct, status, provisional: unlimited ? false : provisional, basis,
         memberUsd: roundUsd(memberUsage.usd), poolTotalUsd: roundUsd(denom.usd || 0), memberTokens: memberUsage.tokens, memberSteps: memberUsage.steps,
         pendingMembers };

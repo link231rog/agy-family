@@ -6,14 +6,16 @@
 // - Stop hook: triggers a detached, throttled background delta sync right after each turn.
 
 import { manualRecoveryGuide } from '../../core/src/version-recovery.mjs';
+import { normalizeModelName } from '../../core/src/protobuf.mjs';
 import { spawn } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   buildSyncPayload,
   buildWindowsNodeInvocation,
+  claimAutoSyncSlot,
   detectLocalActiveAccountHash,
   extractEmailFromHookPayload,
   fetchBoardSummary,
@@ -31,7 +33,7 @@ import {
   writeActiveAccountCache,
 } from '../../core/src/index.mjs';
 import { openUrlInSystemBrowser } from './browser.mjs';
-import { readHostsRegistry, resolveHostEntry, savedBoardCredentials } from './host.mjs';
+import { readHostConfig, readHostsRegistry, resolveHostEntry, savedBoardCredentials } from './host.mjs';
 import { formatPendingWindow } from '../../core/src/quota-display.mjs';
 import { wakePendingSync, withClientSyncLock } from './pending-sync.mjs';
 import {
@@ -65,7 +67,7 @@ import {
 export { clientConfigDir };
 
 export const FAMILY_HOOK_NAME = 'agy-family';
-export const HOOK_CLIENT_VERSION = '0.7.10';
+export const HOOK_CLIENT_VERSION = '0.7.16';
 const MANAGED_SKILL_MARKER = '<!-- agy-family: managed skill -->';
 const OVER_CAP_REMINDER_COOLDOWN_MS = 30 * 60 * 1000;
 const LOCK_CHECK_TTL_UNLOCKED_MS = 60 * 1000;
@@ -75,7 +77,9 @@ const LOCK_ERROR_BACKOFF_MS = 30 * 1000;
 const LOCK_ERROR_BACKOFF_LOCKED_MS = 10 * 1000;
 const LOCK_CHECK_TIMEOUT_UNLOCKED_MS = 1800;
 const LOCK_CHECK_TIMEOUT_LOCKED_MS = 3000;
+const LOCK_ACCOUNT_CACHE_MAX_AGE_MS = 15 * 60 * 1000;
 const HOOK_UPDATE_WAIT_MS = 9000;
+const HOOK_UPDATE_WAIT_WIN32_MS = 13_000;
 const UPDATE_LOCK_TTL_MS = 180 * 1000;
 const DEFAULT_CLI_PATH = fileURLToPath(new URL('../bin/agy-family.mjs', import.meta.url));
 const VALID_PERIODS = new Set(['today', '7d', 'cycle', '30d']);
@@ -114,7 +118,9 @@ Never print or expose secrets (\`AGY_FAMILY_ADMIN_KEY\`, \`host.json\`/\`hosts.j
 - **Quick diagnostics**:
   - \`Invalid or revoked member token\`: ask manager for a fresh invite and re-run \`agy-family join "..."\`.
   - Admin console re-prompts after key rotation / \`v0.6.40\` upgrade: run \`agy-family open\` to issue a fresh key-bound \`HttpOnly\` admin session.
-  - \`mismatch\` (\`非家庭组号 · 免计\`): active Google account differs from bound family email; non-family usage is safely excluded.
+  - For \`mismatch\` (\`非家庭组号 · 免计\`), check the active account in Antigravity. Non-family usage is excluded.
+  - For stale or missing quota, inspect \`agy-family master status\`. A requested \`agy-family sync --refresh-quota\` checks the official agy once.
+  - To keep checking quota across account switches, the user can run \`agy-family login\` with the bound account. Inspect \`agy-family login --status\` and remove the saved sign-in with \`agy-family logout\`. Keep \`quota-profiles/\` private.
   - Outdated client (\`旧版\`): upgrade with \`agy-family update\`.
 `;
 
@@ -181,6 +187,30 @@ function readHooksFile(filePath) {
   }
 }
 
+function stopCommand(executable, cliPath, platform) {
+  return [{ type: 'command', command: buildHookCommand(executable, cliPath, 'stop', platform), timeout: 5 }];
+}
+
+// Binding a manager alone needs a Stop event, without changing slash commands,
+// existing memberships or a hook that the user disabled in Antigravity.
+export function configureMasterStopHook({
+  home = homedir(), executable = process.execPath, cliPath, platform = process.platform, remove = false,
+} = {}) {
+  const file = agyHooksPath(home);
+  const { data, error } = readHooksFile(file);
+  if (error) throw new Error(`Cannot update ${file}: ${error}`);
+  const entry = data[FAMILY_HOOK_NAME];
+  if (remove) {
+    if (!entry || Object.keys(entry).length !== 1 || !entry.Stop?.[0]?.command?.includes('hook-run')) return false;
+    delete data[FAMILY_HOOK_NAME];
+  } else {
+    if (entry || !cliPath) return false;
+    data[FAMILY_HOOK_NAME] = { Stop: stopCommand(executable, cliPath, platform) };
+  }
+  writeJsonAtomic(file, data);
+  return true;
+}
+
 export function installAntigravityIntegration({
   home = homedir(),
   executable = process.execPath,
@@ -216,13 +246,7 @@ export function installAntigravityIntegration({
           timeout: 15,
         },
       ],
-      Stop: [
-        {
-          type: 'command',
-          command: buildHookCommand(executable, cliPath, 'stop', platform),
-          timeout: 5,
-        },
-      ],
+      Stop: stopCommand(executable, cliPath, platform),
     },
   };
   writeJsonAtomic(hooksFile, nextHooks);
@@ -461,13 +485,18 @@ async function isSurfaceOnPersonalAccount({ cfg, payload, hookEmailHash, home, n
       clientKind: surface === 'desktop' || surface === 'ide' ? 'extension' : 'cli',
       expectedEmailHash: expected,
       now,
+      freshSystemCredential: true,
+      maxCacheAgeMs: LOCK_ACCOUNT_CACHE_MAX_AGE_MS,
     });
+    // Use strict surface-scoped hashes with zero cross-surface fallback so a personal account on
+    // another surface (e.g. Desktop IDE) can never exempt a locked CLI session, or vice versa.
+    const strict = detected?.strictBySource || {};
     const slotHash = normalizeSha256Hex(
       surface === 'ide'
-        ? detected?.bySource?.ide || detected?.bySource?.desktop || detected?.emailHash || ''
+        ? strict.ide || ''
         : surface === 'desktop'
-          ? detected?.bySource?.desktopApp || detected?.bySource?.desktop || detected?.emailHash || ''
-          : detected?.bySource?.cli || detected?.emailHash || '',
+          ? strict.desktopApp || strict.desktop || ''
+          : strict.cli || '',
     );
     return Boolean(slotHash && slotHash !== expected);
   } catch {
@@ -476,8 +505,11 @@ async function isSurfaceOnPersonalAccount({ cfg, payload, hookEmailHash, home, n
 }
 
 export function classifyHookModelPool(modelName) {
-  const s = String(modelName || '').trim().toLowerCase();
-  if (!s || s === 'auto' || s === 'default') return '';
+  const raw = String(modelName || '').trim();
+  const lowRaw = raw.toLowerCase();
+  if (!lowRaw || lowRaw === 'auto' || lowRaw === 'default') return '';
+  const normalized = normalizeModelName(raw).toLowerCase();
+  const s = `${lowRaw} ${normalized}`;
   if (/claude|opus|sonnet|haiku|fable|gpt/.test(s)) return 'thirdParty';
   if (s.includes('gemini')) return 'gemini';
   return '';
@@ -580,16 +612,24 @@ function formatLockBlockedMessage({ lock, statusSnapshot, cfg, now }) {
 function resolveCurrentVersionState({ localVersion = HOOK_CLIENT_VERSION, lockSnap = null, lastRes = null } = {}) {
   const lockHasMinVer = Boolean(lockSnap && typeof lockSnap.minClientVersion === 'string');
   const lockServerAt = Number(lockSnap?.serverSyncedAt || 0);
-  const lastResServerAt = Math.max(Number(lastRes?.syncedAt || 0), Number(lastRes?.versionBlockedAt || 0));
+  const lastResServerAt = Number(lastRes?.syncedAt || 0);
   const lockLocalAt = Number(lockSnap?.checkedAt || 0);
-  const lastResLocalAt = Number(lastRes?.localSavedAt || 0);
-  const lockIsFresher =
-    lockHasMinVer &&
-    (lockServerAt > 0 && lastResServerAt > 0
-      ? lockServerAt >= lastResServerAt
-      : lockLocalAt > 0 && lastResLocalAt > 0
-        ? lockLocalAt >= lastResLocalAt
-        : lockLocalAt >= lastResServerAt);
+  // `versionBlockedAt` is recorded on the client's local wall clock (`Date.now()`), never the server clock;
+  // compare client clocks against client clocks and server clocks against server clocks to resist clock skew.
+  const lastResBlockedLocalAt = Number(lastRes?.versionBlockedAt || 0);
+  const lastResLocalAt = Math.max(Number(lastRes?.localSavedAt || 0), lastResBlockedLocalAt);
+  let lockIsFresher = false;
+  if (lockHasMinVer) {
+    if (lastRes?.blockedByMinVersion && lastResBlockedLocalAt > 0 && lockLocalAt > 0) {
+      lockIsFresher = lockLocalAt >= lastResBlockedLocalAt;
+    } else if (lockServerAt > 0 && lastResServerAt > 0) {
+      lockIsFresher = lockServerAt >= lastResServerAt;
+    } else if (lockLocalAt > 0 && lastResLocalAt > 0) {
+      lockIsFresher = lockLocalAt >= lastResLocalAt;
+    } else {
+      lockIsFresher = lockLocalAt >= Math.max(lastResServerAt, lastResLocalAt);
+    }
+  }
   if (lockIsFresher) {
     return assessClientVersion({
       localVersion,
@@ -601,7 +641,12 @@ function resolveCurrentVersionState({ localVersion = HOOK_CLIENT_VERSION, lockSn
   return assessClientVersion({
     localVersion,
     serverVersion: lastRes?.serverVersion || lockSnap?.serverVersion || '',
-    minClientVersion: lastRes?.minClientVersion || (lockHasMinVer ? lockSnap.minClientVersion : ''),
+    minClientVersion:
+      typeof lastRes?.minClientVersion === 'string'
+        ? lastRes.minClientVersion
+        : lockHasMinVer
+          ? lockSnap.minClientVersion
+          : '',
     blockedByMinVersion: Boolean(lastRes?.blockedByMinVersion),
   });
 }
@@ -936,21 +981,23 @@ async function pickHookMembership({
   }
   let activeHash = hookEmailHash || '';
   let activeBySource = null;
+  const strictSurface = !allowFallback && !hookEmailHash;
   if (!activeHash) {
     try {
       const detected = await detectLocalActiveAccountHash({
         home,
         clientKind: surface === 'desktop' || surface === 'ide' ? 'extension' : 'cli',
         now,
-        freshSystemCredential,
+        freshSystemCredential: freshSystemCredential || !allowFallback,
+        ...(strictSurface ? { maxCacheAgeMs: LOCK_ACCOUNT_CACHE_MAX_AGE_MS } : {}),
       });
-      activeHash = normalizeSha256Hex(detected?.emailHash || '');
-      activeBySource = detected?.bySource || null;
+      activeHash = strictSurface ? '' : normalizeSha256Hex(detected?.emailHash || '');
+      activeBySource = strictSurface ? (detected?.strictBySource || detected?.bySource || null) : (detected?.bySource || null);
     } catch {
       activeHash = '';
     }
   }
-  const resolved = resolveMembershipForAccount(memberships, { activeHash, activeBySource, surface });
+  const resolved = resolveMembershipForAccount(memberships, { activeHash, activeBySource, surface, strictSurface });
   if (resolved.membership || !allowFallback) {
     return resolved;
   }
@@ -1039,7 +1086,14 @@ function readLastUpdateErrorLine(logPath) {
     const lines = readFileSync(logPath, 'utf8')
       .split(/\r?\n/)
       .map((l) => l.trim())
-      .filter((l) => l && !/ExperimentalWarning|trace-warnings/i.test(l));
+      .filter(
+        (l) =>
+          l &&
+          !/ExperimentalWarning|trace-warnings/i.test(l) &&
+          !/^✗ Failed to upgrade agy-family via npm\b/i.test(l) &&
+          !/^npm i -g agy-family@latest\b/i.test(l) &&
+          !/^Updating agy-family \(current v/i.test(l),
+      );
     return sanitizePlainInline(lines.at(-1) || '', 180);
   } catch {
     return '';
@@ -1051,7 +1105,8 @@ async function runHookSelfUpdate({
   cliPath = DEFAULT_CLI_PATH,
   executable = process.execPath,
   spawnFn = spawn,
-  waitMs = HOOK_UPDATE_WAIT_MS,
+  waitMs = undefined,
+  platform = process.platform,
   now = Date.now(),
 } = {}) {
   if (isLocalGitCheckout(cliPath)) {
@@ -1068,6 +1123,11 @@ async function runHookSelfUpdate({
   try {
     rmSync(resultPath, { force: true });
   } catch {}
+  if (existsSync(lockPath) && !readActiveUpdateLock(home, now)) {
+    try {
+      rmSync(lockPath, { force: true });
+    } catch {}
+  }
 
   let logFd = null;
   let child;
@@ -1095,8 +1155,24 @@ async function runHookSelfUpdate({
 
   child.unref?.();
   if (child.pid) {
-    writeJsonAtomic(lockPath, { pid: child.pid, startedAt: now }, 0o600);
+    // Use O_CREAT|O_EXCL (`wx`) instead of renameSync so we never collide with the child's
+    // own lock file on Windows (where renameSync throws EPERM/EBUSY against a concurrent lock).
+    try {
+      const fd = openSync(lockPath, 'wx', 0o600);
+      try {
+        writeSync(fd, `${JSON.stringify({ pid: child.pid, startedAt: now })}\n`, null, 'utf8');
+      } finally {
+        closeSync(fd);
+      }
+    } catch {
+      // Child already acquired lock or filesystem raced harmlessly.
+    }
   }
+
+  const effectiveWaitMs = Math.max(
+    50,
+    Number(waitMs) || (platform === 'win32' ? HOOK_UPDATE_WAIT_WIN32_MS : HOOK_UPDATE_WAIT_MS),
+  );
 
   return await new Promise((resolve) => {
     let settled = false;
@@ -1127,11 +1203,13 @@ async function runHookSelfUpdate({
         finish({ status: 'already-running', fromVersion: res.fromVersion || HOOK_CLIENT_VERSION });
         return;
       }
+      const logErr = readLastUpdateErrorLine(logPath);
+      const rawErr = res?.error && !/^npm exited with code \d+$/i.test(String(res.error).trim()) ? res.error : '';
       finish({
         status: 'failed',
         code: code ?? 1,
         fromVersion: HOOK_CLIENT_VERSION,
-        error: sanitizePlainInline(res?.error || readLastUpdateErrorLine(logPath), 180),
+        error: sanitizePlainInline(rawErr || logErr || res?.error || '', 180),
       });
     };
     const onError = (err) => {
@@ -1148,8 +1226,11 @@ async function runHookSelfUpdate({
     // Keep `timer` ref'd during the bounded wait so the hook stays alive while `child` is unref'd;
     // once `finish()` clears or fires the timer, no ref'd handle remains and the hook exits cleanly.
     const timer = setTimeout(() => {
-      finish({ status: 'background', fromVersion: HOOK_CLIENT_VERSION });
-    }, Math.max(50, Number(waitMs) || HOOK_UPDATE_WAIT_MS));
+      finish({
+        status: platform === 'win32' ? 'timeout-win32' : 'background',
+        fromVersion: HOOK_CLIENT_VERSION,
+      });
+    }, effectiveWaitMs);
     child.once?.('exit', onExit);
     child.once?.('error', onError);
   });
@@ -1162,6 +1243,9 @@ function formatHookUpdateResult(res) {
   }
   if (res?.status === 'already-running') {
     return '⏳ agy-family 正在后台升级中（不会重复触发），请稍等 10~20 秒后输入 /family 或运行 agy-family --version 确认版本。';
+  }
+  if (res?.status === 'timeout-win32') {
+    return '⏳ Windows 下 npm 升级耗时较长（未在钩子时限内完成，钩子退出后系统可能会中止子进程）。请等待数秒后检查版本，若未升级成功请在终端运行：agy-family update';
   }
   if (res?.status === 'background') {
     return '⏳ agy-family 正在后台升级中（网络较慢，已安全转入后台继续完成且不会中断安装），请稍等 15~30 秒后输入 /family 或运行 agy-family --version 确认版本。';
@@ -1191,7 +1275,8 @@ export async function handlePreInvocation(
     cliPath = DEFAULT_CLI_PATH,
     executable = process.execPath,
     spawnFn = spawn,
-    updateWaitMs = HOOK_UPDATE_WAIT_MS,
+    updateWaitMs = undefined,
+    platform = process.platform,
     openBrowser = openUrlInSystemBrowser,
   } = {},
 ) {
@@ -1312,15 +1397,12 @@ export async function handlePreInvocation(
 
     if (!lastRes) return {};
 
-    const effectiveLastResForReminder =
-      verInfo.level === 'ok'
-        ? { ...lastRes, blockedByMinVersion: false, minClientVersion: verInfo.minClientVersion }
-        : {
-            ...lastRes,
-            serverVersion: verInfo.serverVersion || lastRes.serverVersion,
-            minClientVersion: verInfo.minClientVersion || lastRes.minClientVersion,
-            blockedByMinVersion: verInfo.level === 'blocked',
-          };
+    const effectiveLastResForReminder = {
+      ...lastRes,
+      serverVersion: verInfo.serverVersion || lastRes.serverVersion,
+      minClientVersion: verInfo.minClientVersion,
+      blockedByMinVersion: verInfo.level === 'blocked',
+    };
     const tryVersionReminder = () => {
       const verNotice = checkPreInvocationVersionReminder({
         localVersion: HOOK_CLIENT_VERSION,
@@ -1418,7 +1500,7 @@ export async function handlePreInvocation(
     const runner =
       typeof updateRunner === 'function'
         ? updateRunner
-        : () => runHookSelfUpdate({ home, cliPath, executable, spawnFn, waitMs: updateWaitMs, now });
+        : () => runHookSelfUpdate({ home, cliPath, executable, spawnFn, waitMs: updateWaitMs, platform, now });
     try {
       const outcome = await runner();
       return buildZeroTokenResponse(formatHookUpdateResult(outcome));
@@ -1795,7 +1877,8 @@ async function uploadHeadless({ cfg, fullSync = false, home = homedir(), fetchFn
     lookbackDays,
     usageSince: cfg.usageSince ?? null,
     stateDir,
-    forcePersonalQuota: true,
+    refreshPersonalQuota: false,
+    freshSystemCredential: true,
   });
   if (!scan.supported) {
     throw new Error('Local SQLite reader unavailable (requires Node.js >= 22.13).');
@@ -1864,9 +1947,19 @@ async function uploadHeadless({ cfg, fullSync = false, home = homedir(), fetchFn
 export function handleStop({ home = homedir(), executable = process.execPath, cliPath, spawnFn = spawn } = {}) {
   try {
     const { memberships } = readClientMemberships(home);
-    if (memberships.length === 0 || !cliPath) return {};
+    if (!cliPath || !inspectAntigravityIntegration({ home }).hookEnabled) return {};
 
-    if (inspectAntigravityIntegration({ home }).hookEnabled) {
+    if (!memberships.some(m => m?.url && m?.token)) {
+      const host = readHostConfig({ home });
+      if (host?.url && host.adminKey && normalizeSha256Hex(readMasterConfig({ home })?.emailHash) &&
+          claimAutoSyncSlot({ home }).claimed) {
+        const child = spawnFn(executable, [cliPath, 'master', 'sync', '--quiet', '--after-turn'], {
+          detached: true, stdio: 'ignore', windowsHide: true,
+        });
+        child.on?.('error', () => {});
+        child.unref();
+      }
+    } else {
       for (const m of memberships) {
         if (!m?.url || !m?.token) continue;
         wakePendingSync({

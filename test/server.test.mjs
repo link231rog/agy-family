@@ -5639,6 +5639,8 @@ test('board update notifier & one-click Deploy Hook upgrade: caches release chec
   // 7. Rendered HTML includes upgrade modal, Deploy Hook settings & valid inline JS
   const html = renderDashboardHtml({ boardTitle: 'Upgrade Test' });
   assert.ok(html.includes('id="upgradeOverlay"'));
+  assert.ok(html.includes('function focusAdminTargetField(target)'), 'Upgrade modal jump must deterministically open & select Deploy Hook input after loadAdmin');
+  assert.ok(html.includes("pendingAdminFocus = 'deployHook'"), 'Must preserve Deploy Hook focus target across unlock/loadAdmin');
   assert.ok(html.includes('id="setDeployHookUrl"'));
   assert.ok(html.includes('id="setDeployHookToken"'));
   assert.ok(html.includes('triggerServerUpgradeBtn'));
@@ -7389,4 +7391,742 @@ test('Issue #30 audit regressions (P1 #1-#5): same-hour watermark isolation, imm
     now: tDrop,
   });
   assert.ok(rollingAlloc.pools.gemini.pendingCoveragePct >= 12, `preserved 100% watermark after 3h idle must stay valid (got pendingCoveragePct=${rollingAlloc.pools.gemini.pendingCoveragePct})`);
+});
+
+test('v0.7.11 server & UI hardening: P0-3 resetAt-shift & early-reset anti-hijack, P1-1/6/7/8/9/10, and P2-1..P2-9', async (t) => {
+  const db = createSqliteAdapter(':memory:');
+  t.after(() => db.close());
+  let clock = Date.UTC(2026, 11, 14, 10, 0, 0);
+  const hour = 3_600_000;
+  const curHour = Math.floor(clock / hour) * hour;
+  const resetWk = clock + 5 * 24 * hour;
+  const resetWkIso = new Date(resetWk).toISOString();
+
+  let currentAdminKey = 'adm-v0711-secret';
+  const makeApp = () =>
+    createApp({
+      db,
+      adminKey: currentAdminKey,
+      publicBaseUrl: 'https://harden.test',
+      nowFn: () => clock,
+    });
+  let app = makeApp();
+  const req = (path, { method = 'GET', headers = {}, body } = {}) =>
+    app(
+      new Request(`https://harden.test${path}`, {
+        method,
+        headers: { ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}), ...headers },
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      }),
+    );
+  const admin = () => ({ 'X-Admin-Key': currentAdminKey });
+
+  // 1. P2-5: Non-finite USD caps return 400 (never 500 D1_TYPE_ERROR)
+  const badCreate = await req('/api/admin/members', {
+    method: 'POST',
+    headers: admin(),
+    body: { name: 'BadCap', dailyCapUsd: 'not-a-number' },
+  });
+  assert.equal(badCreate.status, 400);
+
+  const mgr = await (await req('/api/admin/members', { method: 'POST', headers: admin(), body: { name: 'Mgr', role: 'manager', email: 'mgr@gmail.com', quotaPct: 50 } })).json();
+  const bob = await (await req('/api/admin/members', { method: 'POST', headers: admin(), body: { name: 'Bob', role: 'member', email: 'bob@gmail.com', quotaPct: 50, dailyCapUsd: 1 } })).json();
+  const web = await (await req('/api/admin/members', { method: 'POST', headers: admin(), body: { name: 'WebOnly', role: 'member', quotaPct: 0 } })).json();
+
+  const badPatch = await req(`/api/admin/members/${bob.member.id}`, {
+    method: 'PATCH',
+    headers: admin(),
+    body: { weeklyCapUsd: 'NaN' },
+  });
+  assert.equal(badPatch.status, 400);
+
+  // 2. P1-9: 5h-only masterSubscriptionQuota must NOT activate subscription mode (keeps relative mode, no trapped pending)
+  const { hashEmailSha256 } = await import('../packages/core/src/index.mjs');
+  const mgrHash = hashEmailSha256('mgr@gmail.com');
+  const bobHash = hashEmailSha256('bob@gmail.com');
+  await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${mgr.token}` },
+    body: {
+      deviceId: 'dev_mgr',
+      syncedAt: clock,
+      usageThroughAt: clock,
+      lookbackDays: 31,
+      odometer: { dbFiles: 1, allTimeSteps: 2, allTimeTokens: 100_000 },
+      account: { emailHash: mgrHash },
+      buckets: [],
+      subscriptionQuota: {
+        emailHash: mgrHash,
+        planTier: 'Google AI Pro',
+        observedAt: clock,
+        buckets: { 'gemini-5h': { remainingFraction: 0.8, resetTime: new Date(clock + 4 * hour).toISOString() } },
+      },
+    },
+  });
+  const board5hOnly = await (await req('/api/board?period=today')).json();
+  assert.equal(board5hOnly.summary.quotaMode, 'relative', '5h-only quota must not trap board in subscription mode');
+  assert.equal(board5hOnly.summary.pendingQuotaCount, 0);
+
+  // 3. P0-3: Non-manager cannot hijack unexpired master window by shifting resetAt +15m OR spoofing resetless 100%,
+  //    and future observedAt is clamped to now + 60s.
+  await req('/api/admin/settings', { method: 'PATCH', headers: admin(), body: { overQuotaAction: 'auto-lock' } });
+  clock += 5 * 60_000;
+  await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${mgr.token}` },
+    body: {
+      deviceId: 'dev_mgr',
+      syncedAt: clock,
+      usageThroughAt: clock,
+      lookbackDays: 31,
+      odometer: { dbFiles: 1, allTimeSteps: 2, allTimeTokens: 100_000 },
+      account: { emailHash: mgrHash },
+      buckets: [],
+      subscriptionQuota: {
+        emailHash: mgrHash,
+        planTier: 'Google AI Pro',
+        observedAt: clock + 10 * 60_000, // +10m future skew -> must clamp to clock + 60s
+        buckets: {
+          'gemini-weekly': { remainingFraction: 0.3, resetTime: resetWkIso },
+          '3p-weekly': { remainingFraction: 0.9, resetTime: resetWkIso },
+        },
+      },
+    },
+  });
+  const boardClamped = await (await req('/api/board?period=today')).json();
+  assert.ok(boardClamped.masterSubscriptionQuota.observedAt <= clock + 60_000, 'observedAt must clamp to <= now + 60s');
+
+  // Bob spends heavily on Gemini -> gets auto-locked (70% > 50% share)
+  await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${bob.token}` },
+    body: {
+      deviceId: 'dev_bob',
+      syncedAt: clock,
+      usageThroughAt: clock,
+      lookbackDays: 31,
+      odometer: { dbFiles: 1, allTimeSteps: 30, allTimeTokens: 6_000_000 },
+      account: { emailHash: bobHash },
+      buckets: [{ hourMs: curHour, source: 'desktop', model: 'Gemini 4 Neon', inputTokens: 6_000_000, outputTokens: 200_000, cacheReadTokens: 0, steps: 30 }],
+    },
+  });
+  const bobLockedStatus = await (await req('/api/member/status', { headers: { Authorization: `Bearer ${bob.token}` } })).json();
+  assert.equal(bobLockedStatus.lock.locked, true);
+
+  // Attack A: Bob shifts resetAt by +15m and claims 99% remaining with future timestamp -> MUST be rejected + quota.outlier!
+  clock += 2 * 60_000;
+  const shiftedResetIso = new Date(resetWk + 15 * 60_000).toISOString();
+  await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${bob.token}` },
+    body: {
+      deviceId: 'dev_bob',
+      syncedAt: clock,
+      usageThroughAt: clock,
+      lookbackDays: 31,
+      odometer: { dbFiles: 1, allTimeSteps: 30, allTimeTokens: 6_000_000 },
+      account: { emailHash: bobHash },
+      buckets: [{ hourMs: curHour, source: 'desktop', model: 'Gemini 4 Neon', inputTokens: 6_000_000, outputTokens: 200_000, cacheReadTokens: 0, steps: 30 }],
+      subscriptionQuota: {
+        emailHash: bobHash,
+        planTier: 'Google AI Pro',
+        observedAt: clock + 5 * 60_000,
+        buckets: {
+          'gemini-weekly': { remainingFraction: 0.99, resetTime: shiftedResetIso },
+        },
+      },
+    },
+  });
+  const boardAfterShift = await (await req('/api/board?period=today')).json();
+  assert.equal(boardAfterShift.masterSubscriptionQuota.gemini.weeklyPct, 30, 'Shifted resetAt spoof must not hijack master quota');
+  const bobStillLocked = await (await req('/api/member/status', { headers: { Authorization: `Bearer ${bob.token}` } })).json();
+  assert.equal(bobStillLocked.lock.locked, true, 'Shifted resetAt spoof must not self-unlock');
+  const shiftOutlier = await db.get("SELECT * FROM integrity_events WHERE member_id = ? AND kind = 'quota.outlier'", [bob.member.id]);
+  assert.ok(shiftOutlier, 'Shifted resetAt hijack attempt must log high-severity quota.outlier');
+
+  // Attack B: 20m later, solitary non-manager Bob claims resetless 100% -> MUST NOT trigger early reset!
+  clock += 20 * 60_000;
+  await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${bob.token}` },
+    body: {
+      deviceId: 'dev_bob',
+      syncedAt: clock,
+      usageThroughAt: clock,
+      lookbackDays: 31,
+      odometer: { dbFiles: 1, allTimeSteps: 30, allTimeTokens: 6_000_000 },
+      account: { emailHash: bobHash },
+      buckets: [{ hourMs: curHour, source: 'desktop', model: 'Gemini 4 Neon', inputTokens: 6_000_000, outputTokens: 200_000, cacheReadTokens: 0, steps: 30 }],
+      subscriptionQuota: {
+        emailHash: bobHash,
+        planTier: 'Google AI Pro',
+        observedAt: clock,
+        buckets: { 'gemini-weekly': { remainingFraction: 1.0 } },
+      },
+    },
+  });
+  const boardAfterEarlySpoof = await (await req('/api/board?period=today')).json();
+  assert.equal(boardAfterEarlySpoof.masterSubscriptionQuota.gemini.weeklyPct, 30, 'Solitary non-manager cannot spoof resetless 100% early reset');
+
+  // 4. P1-7: Viewing historical period (`yesterday`) or another source (`cli`) must STILL show Bob's live lock!
+  const boardYesterday = await (await req('/api/board?period=yesterday')).json();
+  const bobYesterday = boardYesterday.members.find((m) => m.id === bob.member.id);
+  assert.equal(bobYesterday.lock.locked, true, 'Yesterday board view must still reflect live active lock');
+  const boardCliOnly = await (await req('/api/board?period=today&source=cli')).json();
+  const bobCliOnly = boardCliOnly.members.find((m) => m.id === bob.member.id);
+  assert.equal(bobCliOnly.lock.locked, true, 'CLI-filtered board view must still reflect live active lock');
+
+  // 5. P2-2: 72h-old backfill from a 2nd device while Bob is auto-locked must NOT fire false `lock.bypassed`!
+  clock += 5 * 60_000;
+  const oldHour72h = curHour - 72 * hour;
+  await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${bob.token}` },
+    body: {
+      deviceId: 'dev_bob_2',
+      syncedAt: clock,
+      usageThroughAt: clock,
+      lookbackDays: 31,
+      odometer: { dbFiles: 1, allTimeSteps: 5, allTimeTokens: 200_000 },
+      account: { emailHash: bobHash },
+      buckets: [{ hourMs: oldHour72h, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 200_000, outputTokens: 20_000, cacheReadTokens: 0, steps: 5 }],
+    },
+  });
+  const falseBypass = await db.all("SELECT * FROM integrity_events WHERE member_id = ? AND kind = 'lock.bypassed'", [bob.member.id]);
+  assert.equal(falseBypass.length, 0, '72h-old backfill from 2nd device must not fire false lock.bypassed');
+
+  // 6. P1-6: Verified member syncing WITH subscriptionQuota STILL invalidates overlapping peer solo samples,
+  //    and 0%-share never-synced web-only member (`WebOnly`) does not block solo-rate sampling!
+  await db.run(
+    `INSERT INTO quota_solo_samples (id, pool, member_id, member_name, drop_pct, delta_usd, delta_tokens, usd_per_pct, tokens_per_pct, window_start_at, window_end_at, detected_at)
+     VALUES ('solo_stale', 'thirdParty', ?, 'Mgr', 5, 2.0, 100000, 0.4, 20000, ?, ?, ?)`,
+    [mgr.member.id, clock - 20 * 60_000, clock - 2 * 60_000, clock - 2 * 60_000],
+  );
+  // Ensure Bob's last_seen_at was before window_end_at so his backfill overlaps it
+  await db.run('UPDATE members SET last_seen_at = ? WHERE id = ?', [clock - 25 * 60_000, bob.member.id]);
+  clock += 60_000;
+  await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${bob.token}` },
+    body: {
+      deviceId: 'dev_bob',
+      syncedAt: clock,
+      usageThroughAt: clock,
+      lookbackDays: 31,
+      odometer: { dbFiles: 1, allTimeSteps: 34, allTimeTokens: 6_400_000 },
+      account: { emailHash: bobHash },
+      buckets: [
+        { hourMs: curHour, source: 'desktop', model: 'Gemini 4 Neon', inputTokens: 6_000_000, outputTokens: 200_000, cacheReadTokens: 0, steps: 30 },
+        { hourMs: curHour, source: 'cli', model: 'Claude Sonnet 4.6', inputTokens: 400_000, outputTokens: 20_000, cacheReadTokens: 0, steps: 4 },
+      ],
+      subscriptionQuota: {
+        emailHash: bobHash,
+        planTier: 'Google AI Pro',
+        observedAt: clock,
+        buckets: { '3p-weekly': { remainingFraction: 0.9, resetTime: resetWkIso } },
+      },
+    },
+  });
+  const survivingSolo = await db.get("SELECT id FROM quota_solo_samples WHERE id = 'solo_stale'");
+  assert.equal(survivingSolo, null, 'Verified member sync with subscriptionQuota must still invalidate overlapping peer solo samples');
+
+  // 7. P1-8: auditDiagnostics respects unlimitedQuotaPools, excludes info events & 0%-share never-synced web-only members
+  await req('/api/admin/settings', {
+    method: 'PATCH',
+    headers: admin(),
+    body: { unlimitedQuotaPools: ['gemini'] },
+  });
+  await db.run(
+    "INSERT INTO integrity_events (id, member_id, member_name, device_id, kind, severity, summary, detected_at) VALUES ('ev_info', ?, 'Mgr', 'dev_mgr', 'session.wipe', 'info', 'minor cleanup', ?)",
+    [mgr.member.id, clock],
+  );
+  const ov = await (await req('/api/admin/overview', { headers: admin() })).json();
+  const gemDiag = ov.auditDiagnostics.pools.find((p) => p.key === 'gemini');
+  assert.equal(gemDiag.unlimited, true);
+  assert.equal(gemDiag.gapWarning, false, 'Unlimited pool must not raise gapWarning in auditDiagnostics');
+  const mgrDiag = ov.auditDiagnostics.members.find((m) => m.id === mgr.member.id);
+  assert.equal(mgrDiag.integrityFlags7d, 0, 'severity=info events must not count toward integrityFlags7d');
+  const webDiag = ov.auditDiagnostics.members.find((m) => m.id === web.member.id);
+  assert.equal(webDiag.status, 'ok', '0%-share never-synced web-only member must not be flagged offline in auditDiagnostics');
+  assert.equal(webDiag.riskScore, 0);
+
+  // 8. P1-10: Admin-key POST /api/auth/ticket with { readonly: true } mints working scope='viewer' session
+  await req('/api/admin/settings', { method: 'PATCH', headers: admin(), body: { boardAccessMode: 'cli-only' } });
+  const roTicketRes = await req('/api/auth/ticket', {
+    method: 'POST',
+    headers: admin(),
+    body: { readonly: true },
+  });
+  assert.equal(roTicketRes.status, 200);
+  const roTicket = await roTicketRes.json();
+  assert.equal(roTicket.scope, 'viewer');
+  const enterRes = await req(`/auth/enter?t=${encodeURIComponent(roTicket.ticket)}`);
+  assert.equal(enterRes.status, 302);
+  const cookieHeader = (enterRes.headers.get('set-cookie') || '').split(';')[0];
+  assert.ok(cookieHeader.startsWith('agf_session='));
+  const meViewer = await (await req('/api/auth/me', { headers: { Cookie: cookieHeader } })).json();
+  assert.equal(meViewer.authenticated, true);
+  assert.equal(meViewer.scope, 'viewer');
+  assert.equal(meViewer.isAdmin, false);
+  const boardViewer = await req('/api/board?period=today', { headers: { Cookie: cookieHeader } });
+  assert.equal(boardViewer.status, 200, 'viewer cookie must grant read access on cli-only board');
+  const adminBlocked = await req('/api/admin/overview', { headers: { Cookie: cookieHeader } });
+  assert.equal(adminBlocked.status, 401, 'viewer cookie must never grant admin access');
+
+  // Rotating admin key immediately invalidates admin-backed viewer session
+  currentAdminKey = 'adm-v0711-rotated';
+  app = makeApp();
+  const meAfterRotate = await (await req('/api/auth/me', { headers: { Cookie: cookieHeader } })).json();
+  assert.equal(meAfterRotate.authenticated, false, 'viewer session must invalidate when admin key rotates');
+
+  // 9. P2-8: Deleting a member clears covered_* watermarks on quota_pool_changes
+  await db.run(
+    "INSERT OR REPLACE INTO quota_pool_changes (pool, remaining_pct, reset_at, observed_at, covered_pct, covered_at, covered_usd) VALUES ('gemini-weekly', 30, ?, ?, 50, ?, 12.5)",
+    [resetWk, clock, clock - 60_000],
+  );
+  const delRes = await req(`/api/admin/members/${web.member.id}`, { method: 'DELETE', headers: admin() });
+  assert.equal(delRes.status, 200);
+  const qpcAfterDel = await db.get("SELECT covered_pct, covered_at, covered_usd FROM quota_pool_changes WHERE pool = 'gemini-weekly'");
+  assert.equal(qpcAfterDel.covered_pct, null);
+  assert.equal(qpcAfterDel.covered_usd, null);
+
+  // 10. UI fixes: P1-1 (X-View-Key), P2-3 (#upgradeOverlay z-index), P2-4 (no cap zeroing), P2-9 (d.rules.offlineAlertHours)
+  const html = renderDashboardHtml({ boardTitle: 'UI Check' });
+  assert.equal(html.includes("'X-Board-Key'"), false, 'P1-1: must never send X-Board-Key');
+  assert.ok(html.includes("#upgradeOverlay { z-index: 60; }"), 'P2-3: upgrade modal must stack above admin modal');
+  assert.equal(html.includes('defaultDailyCapUsd: 0'), false, 'P2-4: saving rules must not wipe defaultDailyCapUsd');
+  assert.ok(html.includes('d.rules?.offlineAlertHours'), 'P2-9: presence tooltip must read d.rules.offlineAlertHours');
+
+  // 11. Audit #2, #3, #5, #7:
+  //     (#2) Solitary non-manager cannot hijack fresh resetless 100% pool down to 0% with fake future resetAt
+  //     (#3) 2+ honest peers observing real early reset >15m after master do NOT snap back when dropping 100%->98%
+  //     (#5) Shifted resetAt against a >60m stale master is rejected WITHOUT false high-severity quota.outlier
+  //     (#7) auditDiagnostics matches board.mjs on short/colliding device IDs for active version.blocked
+  const { reconcileFamilySubscriptionQuota, buildAdminAuditDiagnostics } = await import('../packages/server-core/src/stats.mjs');
+  const tBase = Date.UTC(2026, 11, 14, 18, 0, 0);
+  const famMembers = [
+    { id: 'm_mgr', name: 'Mgr', role: 'manager', active: 1, expected_email_hash: 'a'.repeat(64), last_account_status: 'verified' },
+    { id: 'm_bob', name: 'Bob', role: 'member', active: 1, expected_email_hash: 'b'.repeat(64), last_account_status: 'verified' },
+    { id: 'm_carol', name: 'Carol', role: 'member', active: 1, expected_email_hash: 'c'.repeat(64), last_account_status: 'verified' },
+  ];
+  // #2: Master observed 100% resetless 1m ago; Bob claims 0% with fake resetAt +7d -> rejected + outlier!
+  const res2 = reconcileFamilySubscriptionQuota(
+    [
+      { scope: 'master', member_id: 'm_mgr', gemini_weekly_pct: 100, gemini_weekly_reset_at: null, source: 'sync', observed_at: tBase - 60_000, updated_at: tBase - 60_000 },
+      { scope: 'member:m_bob', member_id: 'm_bob', gemini_weekly_pct: 0, gemini_weekly_reset_at: tBase + 7 * 86_400_000, source: 'sync-verified', observed_at: tBase, updated_at: tBase },
+    ],
+    famMembers,
+    tBase,
+  );
+  assert.equal(res2.masterSubscriptionQuota.gemini.weeklyPct, 100, 'Audit #2: solitary non-manager cannot hijack fresh resetless 100% pool to 0%');
+  assert.ok(res2.outliers.some((o) => o.memberId === 'm_bob'), 'Audit #2: must flag quota.outlier on post-reset drop spoof');
+
+  // #2b: Even when honest Carol already activated the +7d resetAt window (95%), Bob matching Carol's resetAt
+  //      with spoofed 0% MUST still be filtered against fresh resetless-100% Master so Carol (95%) wins!
+  const res2b = reconcileFamilySubscriptionQuota(
+    [
+      { scope: 'master', member_id: 'm_mgr', gemini_weekly_pct: 100, gemini_weekly_reset_at: null, source: 'sync', observed_at: tBase - 60_000, updated_at: tBase - 60_000 },
+      { scope: 'member:m_carol', member_id: 'm_carol', gemini_weekly_pct: 95, gemini_weekly_reset_at: tBase + 7 * 86_400_000, source: 'sync-verified', observed_at: tBase - 10_000, updated_at: tBase - 10_000 },
+      { scope: 'member:m_bob', member_id: 'm_bob', gemini_weekly_pct: 0, gemini_weekly_reset_at: tBase + 7 * 86_400_000, source: 'sync-verified', observed_at: tBase, updated_at: tBase },
+    ],
+    famMembers,
+    tBase,
+  );
+  assert.equal(res2b.masterSubscriptionQuota.gemini.weeklyPct, 95, 'Audit #2b: Bob 0% must not hijack post-reset window shared with honest Carol 95%');
+  assert.ok(res2b.outliers.some((o) => o.memberId === 'm_bob' && o.reason === 'post-reset-drop-spoof'));
+
+  // #2c: Stale cached 5h-older member rows (100% before drop, or old resetAt before early reset) MUST NOT
+  //      trigger false high-severity early-reset-spoof or reset-window-mismatch tamper alerts!
+  const resStaleEarly = reconcileFamilySubscriptionQuota(
+    [
+      { scope: 'member:m_bob', member_id: 'm_bob', gemini_weekly_pct: 100, gemini_weekly_reset_at: null, source: 'sync-verified', observed_at: tBase - 5 * hour, updated_at: tBase - 5 * hour },
+      { scope: 'master', member_id: 'm_mgr', gemini_weekly_pct: 70, gemini_weekly_reset_at: tBase + 6 * 86_400_000, source: 'sync', observed_at: tBase, updated_at: tBase },
+    ],
+    famMembers,
+    tBase,
+  );
+  assert.equal(resStaleEarly.masterSubscriptionQuota.gemini.weeklyPct, 70);
+  assert.equal(resStaleEarly.outliers.length, 0, '5h-older cached 100% row must NOT trigger false early-reset-spoof alert');
+
+  const resStaleShift = reconcileFamilySubscriptionQuota(
+    [
+      { scope: 'member:m_bob', member_id: 'm_bob', gemini_weekly_pct: 10, gemini_weekly_reset_at: tBase + 5 * 86_400_000, source: 'sync-verified', observed_at: tBase - 24 * hour, updated_at: tBase - 24 * hour },
+      { scope: 'master', member_id: 'm_mgr', gemini_weekly_pct: 95, gemini_weekly_reset_at: tBase + 7 * 86_400_000, source: 'sync', observed_at: tBase, updated_at: tBase },
+    ],
+    famMembers,
+    tBase,
+  );
+  assert.equal(resStaleShift.masterSubscriptionQuota.gemini.weeklyPct, 95);
+  assert.equal(resStaleShift.outliers.length, 0, '24h-older cached pre-reset row must NOT trigger false reset-window-mismatch alert');
+
+  // #2d: Duplicate master+member rows for the SAME stale manager (>60m) must NOT count as 2 distinct peers
+  const resDupMember = reconcileFamilySubscriptionQuota(
+    [
+      { scope: 'master', member_id: 'm_mgr', gemini_weekly_pct: 80, gemini_weekly_reset_at: tBase + 6 * 86_400_000, source: 'sync', observed_at: tBase - 70 * 60_000, updated_at: tBase - 70 * 60_000 },
+      { scope: 'member:m_mgr', member_id: 'm_mgr', gemini_weekly_pct: 80, gemini_weekly_reset_at: tBase + 6 * 86_400_000, source: 'sync-verified', observed_at: tBase - 65 * 60_000, updated_at: tBase - 65 * 60_000 },
+      { scope: 'member:m_bob', member_id: 'm_bob', gemini_weekly_pct: 50, gemini_weekly_reset_at: tBase + 6 * 86_400_000, source: 'sync-verified', observed_at: tBase - 60 * 60_000, updated_at: tBase - 60 * 60_000 },
+    ],
+    famMembers,
+    tBase,
+  );
+  assert.equal(resDupMember.masterSubscriptionQuota.gemini.weeklyPct, 50, 'Same manager master+member rows must NOT count as 2 distinct corroborating peers');
+  assert.equal(resDupMember.outliers.length, 0);
+
+  // #2e: Multiple master clusters + peer cluster select newest master deterministically (no comparator cycle)
+  const resMultiMaster = reconcileFamilySubscriptionQuota(
+    [
+      { scope: 'master', member_id: 'm_mgr', gemini_weekly_pct: 88, gemini_weekly_reset_at: tBase + 7 * 86_400_000, source: 'sync', observed_at: tBase - 30 * 60_000, updated_at: tBase - 30 * 60_000 },
+      { scope: 'member:m_mgr', member_id: 'm_mgr', gemini_weekly_pct: 20, gemini_weekly_reset_at: tBase + 2 * 86_400_000, source: 'sync-verified', observed_at: tBase - 50 * 60_000, updated_at: tBase - 50 * 60_000 },
+      { scope: 'member:m_bob', member_id: 'm_bob', gemini_weekly_pct: 20, gemini_weekly_reset_at: tBase + 2 * 86_400_000, source: 'sync-verified', observed_at: tBase - 5 * 60_000, updated_at: tBase - 5 * 60_000 },
+      { scope: 'member:m_carol', member_id: 'm_carol', gemini_weekly_pct: 60, gemini_weekly_reset_at: tBase + 5 * 86_400_000, source: 'sync-verified', observed_at: tBase - 25 * 60_000, updated_at: tBase - 25 * 60_000 },
+    ],
+    famMembers,
+    tBase,
+  );
+  assert.equal(resMultiMaster.masterSubscriptionQuota.gemini.weeklyPct, 88, 'Newer master cluster (T-30m) must beat older master cluster (T-50m) even when a member pinged older cluster at T-5m');
+
+  // #3: Master observed 20% at T=0; at T=25m, Bob & Carol BOTH observe 98% on new resetAt -> 2+ peer cluster wins (no snap-back!)
+  const t25 = tBase + 25 * 60_000;
+  const res3 = reconcileFamilySubscriptionQuota(
+    [
+      { scope: 'master', member_id: 'm_mgr', gemini_weekly_pct: 20, gemini_weekly_reset_at: tBase + 2 * hour, source: 'sync', observed_at: tBase, updated_at: tBase },
+      { scope: 'member:m_bob', member_id: 'm_bob', gemini_weekly_pct: 98, gemini_weekly_reset_at: tBase + 7 * 86_400_000, source: 'sync-verified', observed_at: t25, updated_at: t25 },
+      { scope: 'member:m_carol', member_id: 'm_carol', gemini_weekly_pct: 98, gemini_weekly_reset_at: tBase + 7 * 86_400_000, source: 'sync-verified', observed_at: t25, updated_at: t25 },
+    ],
+    famMembers,
+    t25,
+  );
+  assert.equal(res3.masterSubscriptionQuota.gemini.weeklyPct, 98, 'Audit #3: 2+ peers >15m newer than master must transition cleanly without snapping back to 20%');
+
+  // #5: Master synced 5h ago (stale >60m); Bob observes new resetAt 95% -> rejected (keeps master) with ZERO false tamper outlier!
+  const t5h = tBase + 5 * hour;
+  const res5 = reconcileFamilySubscriptionQuota(
+    [
+      { scope: 'master', member_id: 'm_mgr', gemini_weekly_pct: 10, gemini_weekly_reset_at: t5h + 2 * 86_400_000, source: 'sync', observed_at: tBase, updated_at: tBase },
+      { scope: 'member:m_bob', member_id: 'm_bob', gemini_weekly_pct: 95, gemini_weekly_reset_at: t5h + 7 * 86_400_000, source: 'sync-verified', observed_at: t5h, updated_at: t5h },
+    ],
+    famMembers,
+    t5h,
+  );
+  assert.equal(res5.masterSubscriptionQuota.gemini.weeklyPct, 10);
+  assert.equal(res5.outliers.length, 0, 'Audit #5: solitary member disagreeing with 5h-stale master must NOT fire false high-severity tamper alert');
+
+  // #7: auditDiagnostics counts active version.blocked for short (<=4 char) and colliding (>5 char suffix) device IDs accurately
+  const diag7 = await buildAdminAuditDiagnostics(db, {
+    members: [{ id: 'm_short', name: 'ShortDev', role: 'member', active: 1, last_seen_at: tBase }],
+    settings: { minClientVersion: '0.7.11' },
+    integrityEvents: [
+      { id: 'ev_s1', member_id: 'm_short', device_id: 'd1', kind: 'version.blocked', severity: 'warn', detected_at: tBase },
+      { id: 'ev_s2', member_id: 'm_short', device_id: 'macA_12345', kind: 'version.blocked', severity: 'warn', detected_at: tBase },
+    ],
+    activeVersionBlockedRows: [
+      { member_id: 'm_short', device_id: 'd1', blocked_version: '0.7.0' },
+      { member_id: 'm_short', device_id: 'macA_12345', blocked_version: '0.7.0' },
+    ],
+    now: tBase,
+  });
+  assert.equal(diag7.members[0].integrityFlags7d, 2, 'Audit #7: must retain active version.blocked flags for short and colliding device IDs');
+});
+
+test('v0.7.12 Orca default-exclusion upgrade: one-time odometer re-baseline avoids false DB-deletion alarms without opening tamper bypasses', async (t) => {
+  const { sha256Hex } = await import('../packages/server-core/src/crypto.mjs');
+  const db = createSqliteAdapter(':memory:');
+  t.after(() => db.close());
+  let clock = Date.UTC(2026, 11, 15, 10, 0, 0);
+  const hour = 3_600_000;
+  const curHour = Math.floor(clock / hour) * hour;
+  const adminKey = 'adm-orca-upgrade';
+  const app = createApp({ db, adminKey, publicBaseUrl: 'https://orca-upg.example.com', nowFn: () => clock });
+  const req = (path, { method = 'GET', headers = {}, body } = {}) =>
+    app(
+      new Request(`https://orca-upg.example.com${path}`, {
+        method,
+        headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...headers },
+        body: body ? JSON.stringify(body) : undefined,
+      }),
+    );
+
+  const orcaUser = await (await req('/api/admin/members', {
+    method: 'POST', headers: { 'X-Admin-Key': adminKey },
+    body: { name: 'OrcaUser', email: 'orca@family.test' },
+  })).json();
+  const nativeOnly = await (await req('/api/admin/members', {
+    method: 'POST', headers: { 'X-Admin-Key': adminKey },
+    body: { name: 'NativeOnly', email: 'native@family.test' },
+  })).json();
+  const orcaHash = await sha256Hex('orca@family.test');
+  const nativeHash = await sha256Hex('native@family.test');
+
+  // 1. Both devices start on v0.7.11: OrcaUser synced CLI + Orca; NativeOnly synced CLI only.
+  await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${orcaUser.token}` },
+    body: {
+      deviceId: 'dev_orca',
+      client: { kind: 'cli', version: '0.7.11', platform: 'macOS' },
+      account: { emailHash: orcaHash, status: 'verified' },
+      syncedAt: clock,
+      usageThroughAt: clock,
+      lookbackDays: 31,
+      odometer: { dbFiles: 6, allTimeSteps: 200, allTimeTokens: 5_000_000 },
+      sessionWatermarks: [
+        { id: 'sess_cli_1', steps: 80, tokens: 2_000_000, lastTsMs: clock },
+        { id: 'sess_orca_1', steps: 70, tokens: 1_800_000, lastTsMs: clock },
+        { id: 'sess_orca_2', steps: 50, tokens: 1_200_000, lastTsMs: clock },
+      ],
+      buckets: [
+        { hourMs: curHour, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 1_000_000, outputTokens: 50_000, cacheReadTokens: 0, steps: 80 },
+        { hourMs: curHour, source: 'orca', model: 'Gemini 4 Neon', inputTokens: 1_500_000, outputTokens: 80_000, cacheReadTokens: 0, steps: 120 },
+      ],
+    },
+  });
+  await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${nativeOnly.token}` },
+    body: {
+      deviceId: 'dev_native',
+      client: { kind: 'cli', version: '0.7.11', platform: 'macOS' },
+      account: { emailHash: nativeHash, status: 'verified' },
+      syncedAt: clock,
+      usageThroughAt: clock,
+      lookbackDays: 31,
+      odometer: { dbFiles: 6, allTimeSteps: 200, allTimeTokens: 5_000_000 },
+      sessionWatermarks: [
+        { id: 'nat_1', steps: 100, tokens: 2_500_000, lastTsMs: clock },
+        { id: 'nat_2', steps: 100, tokens: 2_500_000, lastTsMs: clock },
+      ],
+      buckets: [
+        { hourMs: curHour, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 2_500_000, outputTokens: 130_000, cacheReadTokens: 0, steps: 200 },
+      ],
+    },
+  });
+
+  // 2. OrcaUser upgrades 0.7.11 -> 0.7.12 where Orca is excluded by default: DB count & steps drop cleanly with ZERO false alerts,
+  //    while previously stored Orca historical bucket stays preserved!
+  clock += 5 * 60_000;
+  await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${orcaUser.token}` },
+    body: {
+      deviceId: 'dev_orca',
+      client: { kind: 'cli', version: '0.7.12', platform: 'macOS' },
+      account: { emailHash: orcaHash, status: 'verified' },
+      syncedAt: clock,
+      usageThroughAt: clock,
+      lookbackDays: 31,
+      odometer: { dbFiles: 2, allTimeSteps: 80, allTimeTokens: 2_000_000 },
+      sessionWatermarks: [{ id: 'sess_cli_1', steps: 80, tokens: 2_000_000, lastTsMs: clock }],
+      buckets: [],
+    },
+  });
+  const orcaEventsAfterUpgrade = await db.all(
+    "SELECT kind, severity FROM integrity_events WHERE member_id = ? AND kind IN ('odometer.shrink', 'session.wipe')",
+    [orcaUser.member.id],
+  );
+  assert.equal(orcaEventsAfterUpgrade.length, 0, 'v0.7.11 -> v0.7.12 bound Orca exclusion must NOT fire false odometer.shrink or session.wipe');
+  const keptOrcaHistory = await db.get(
+    "SELECT steps FROM usage_buckets WHERE member_id = ? AND source = 'orca'",
+    [orcaUser.member.id],
+  );
+  assert.equal(keptOrcaHistory?.steps, 120, 'historical Orca usage must remain intact after upgrade');
+
+  // 2b. Audit #2: REBASELINE_ODOMETER_FULL_SQL must reset max_db_files to 2 (NOT leave it stuck at 6),
+  //     so later creating and deleting 1 small 10-step native chat does NOT falsely trip (dbDrop>=2 && stepDrop>=10).
+  const rebaselinedOdo = await db.get(
+    'SELECT max_db_files, max_all_time_steps FROM device_odometers WHERE member_id = ? AND device_id = ?',
+    [orcaUser.member.id, 'dev_orca'],
+  );
+  assert.equal(rebaselinedOdo.max_db_files, 2, 'max_db_files must reset to post-Orca native count');
+  clock += 60_000;
+  await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${orcaUser.token}` },
+    body: {
+      deviceId: 'dev_orca',
+      client: { kind: 'cli', version: '0.7.12', platform: 'macOS' },
+      account: { emailHash: orcaHash, status: 'verified' },
+      syncedAt: clock, usageThroughAt: clock, lookbackDays: 31,
+      odometer: { dbFiles: 3, allTimeSteps: 90, allTimeTokens: 2_100_000 },
+      sessionWatermarks: [{ id: 'sess_cli_1', steps: 80, tokens: 2_000_000, lastTsMs: clock }],
+      buckets: [],
+    },
+  });
+  clock += 60_000;
+  await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${orcaUser.token}` },
+    body: {
+      deviceId: 'dev_orca',
+      client: { kind: 'cli', version: '0.7.12', platform: 'macOS' },
+      account: { emailHash: orcaHash, status: 'verified' },
+      syncedAt: clock, usageThroughAt: clock, lookbackDays: 31,
+      odometer: { dbFiles: 2, allTimeSteps: 80, allTimeTokens: 2_000_000 },
+      sessionWatermarks: [{ id: 'sess_cli_1', steps: 80, tokens: 2_000_000, lastTsMs: clock }],
+      buckets: [],
+    },
+  });
+  const afterSmallCleanup = await db.all(
+    "SELECT kind FROM integrity_events WHERE member_id = ? AND kind = 'odometer.shrink'",
+    [orcaUser.member.id],
+  );
+  assert.equal(afterSmallCleanup.length, 0, 'benign 1-file 10-step cleanup after Orca re-baseline must NOT trip old max_db_files peak');
+
+  // 3. Audit #1: Flipping client.kind ('cli' -> 'extension') with version '0.7.11' MUST log version.downgrade,
+  //    MUST preserve monotonic member_devices.client_version ('0.7.12'), and EVEN after clearing integrity_events,
+  //    subsequent real DB deletion on v0.7.12 MUST still fire high-severity odometer.shrink!
+  clock += 5 * 60_000;
+  await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${orcaUser.token}` },
+    body: {
+      deviceId: 'dev_orca',
+      client: { kind: 'extension', version: '0.7.11', platform: 'macOS' },
+      account: { emailHash: orcaHash, status: 'verified' },
+      syncedAt: clock, lookbackDays: 31, buckets: [],
+    },
+  });
+  const flipDowngrade = await db.get(
+    "SELECT id FROM integrity_events WHERE member_id = ? AND kind = 'version.downgrade'",
+    [orcaUser.member.id],
+  );
+  assert.ok(flipDowngrade, 'Audit #1: semver downgrade across client.kind flip MUST log version.downgrade');
+  const devRowAfterFlip = await db.get(
+    'SELECT client_version FROM member_devices WHERE member_id = ? AND device_id = ?',
+    [orcaUser.member.id, 'dev_orca'],
+  );
+  assert.equal(devRowAfterFlip.client_version, '0.7.12', 'Audit #1: downgrade attempt must never roll client_version backward');
+  // Non-semver stepping-stone ('dev' -> '0.7.11') must ALSO never overwrite a stored semver!
+  clock += 60_000;
+  await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${orcaUser.token}` },
+    body: {
+      deviceId: 'dev_orca',
+      client: { kind: 'cli', version: 'dev', platform: 'macOS' },
+      account: { emailHash: orcaHash, status: 'verified' },
+      syncedAt: clock, lookbackDays: 31, buckets: [],
+    },
+  });
+  const devRowAfterNonSemver = await db.get(
+    'SELECT client_version FROM member_devices WHERE member_id = ? AND device_id = ?',
+    [orcaUser.member.id, 'dev_orca'],
+  );
+  assert.equal(devRowAfterNonSemver.client_version, '0.7.12', 'Audit #1b: non-semver client.version must never overwrite stored semver');
+  await db.run('DELETE FROM integrity_events WHERE member_id = ?', [orcaUser.member.id]);
+
+  clock += 5 * 60_000;
+  await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${orcaUser.token}` },
+    body: {
+      deviceId: 'dev_orca',
+      client: { kind: 'cli', version: '0.7.12', platform: 'macOS' },
+      account: { emailHash: orcaHash, status: 'verified' },
+      syncedAt: clock,
+      usageThroughAt: clock,
+      lookbackDays: 31,
+      odometer: { dbFiles: 1, allTimeSteps: 30, allTimeTokens: 800_000 },
+      sessionWatermarks: [{ id: 'sess_cli_1', steps: 30, tokens: 800_000, lastTsMs: clock }],
+      buckets: [],
+    },
+  });
+  const orcaRealDelete = await db.all(
+    "SELECT kind, severity FROM integrity_events WHERE member_id = ? AND kind = 'odometer.shrink'",
+    [orcaUser.member.id],
+  );
+  assert.equal(orcaRealDelete.length, 1, 'real native DB deletion after upgrade (even after kind-flip + event clear) must still trigger odometer.shrink');
+  assert.equal(orcaRealDelete[0].severity, 'high');
+
+  // 4. Audit #3: Mismatch first 0.7.12 sync + intermediate multi-batch (incompleteSync: true, no odometer) MUST defer
+  //    storing client_version until the final batch carrying odometer arrives, then re-baseline cleanly with 0 alerts!
+  const multiUser = await (await req('/api/admin/members', {
+    method: 'POST', headers: { 'X-Admin-Key': adminKey },
+    body: { name: 'MultiOrca', email: 'multi@family.test' },
+  })).json();
+  const multiHash = await sha256Hex('multi@family.test');
+  await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${multiUser.token}` },
+    body: {
+      deviceId: 'dev_multi',
+      client: { kind: 'cli', version: '0.7.11', platform: 'macOS' },
+      account: { emailHash: multiHash, status: 'verified' },
+      syncedAt: clock, usageThroughAt: clock, lookbackDays: 31,
+      odometer: { dbFiles: 5, allTimeSteps: 180, allTimeTokens: 4_000_000 },
+      sessionWatermarks: [{ id: 'm_cli', steps: 60, tokens: 1_500_000, lastTsMs: clock }, { id: 'm_orca', steps: 120, tokens: 2_500_000, lastTsMs: clock }],
+      buckets: [{ hourMs: curHour, source: 'orca', model: 'Gemini 4 Neon', inputTokens: 1_200_000, outputTokens: 60_000, cacheReadTokens: 0, steps: 120 }],
+    },
+  });
+  clock += 60_000;
+  // First 0.7.12 sync while on personal account (mismatch, no odometer)
+  await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${multiUser.token}` },
+    body: {
+      deviceId: 'dev_multi',
+      client: { kind: 'cli', version: '0.7.12', platform: 'macOS' },
+      account: { emailHash: 'f'.repeat(64), status: 'mismatch' },
+      syncedAt: clock, lookbackDays: 31, buckets: [],
+    },
+  });
+  // Next 0.7.12 sync batch 1 (incompleteSync: true, no odometer)
+  clock += 60_000;
+  await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${multiUser.token}` },
+    body: {
+      deviceId: 'dev_multi',
+      client: { kind: 'cli', version: '0.7.12', platform: 'macOS' },
+      account: { emailHash: multiHash, status: 'verified' },
+      incompleteSync: true,
+      syncedAt: clock, lookbackDays: 31,
+      buckets: [{ hourMs: curHour, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 600_000, outputTokens: 20_000, cacheReadTokens: 0, steps: 60 }],
+    },
+  });
+  // Final batch with shrunken non-Orca odometer
+  clock += 60_000;
+  await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${multiUser.token}` },
+    body: {
+      deviceId: 'dev_multi',
+      client: { kind: 'cli', version: '0.7.12', platform: 'macOS' },
+      account: { emailHash: multiHash, status: 'verified' },
+      incompleteSync: false,
+      syncedAt: clock, usageThroughAt: clock, lookbackDays: 31,
+      odometer: { dbFiles: 1, allTimeSteps: 60, allTimeTokens: 1_500_000 },
+      sessionWatermarks: [{ id: 'm_cli', steps: 60, tokens: 1_500_000, lastTsMs: clock }],
+      buckets: [],
+    },
+  });
+  const multiAlerts = await db.all(
+    "SELECT kind FROM integrity_events WHERE member_id = ? AND kind IN ('odometer.shrink', 'session.wipe')",
+    [multiUser.member.id],
+  );
+  assert.equal(multiAlerts.length, 0, 'Audit #3: mismatch + multi-batch first 0.7.12 sync must still cleanly re-baseline on final batch');
+  const multiDevVer = await db.get('SELECT client_version FROM member_devices WHERE member_id = ? AND device_id = ?', [multiUser.member.id, 'dev_multi']);
+  assert.equal(multiDevVer.client_version, '0.7.12');
+
+  // 5. NativeOnly (NO prior Orca buckets) upgrading 0.7.11 -> 0.7.12 while deleting DBs MUST still fire high-severity odometer.shrink!
+  await req('/api/sync', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${nativeOnly.token}` },
+    body: {
+      deviceId: 'dev_native',
+      client: { kind: 'cli', version: '0.7.12', platform: 'macOS' },
+      account: { emailHash: nativeHash, status: 'verified' },
+      syncedAt: clock,
+      usageThroughAt: clock,
+      lookbackDays: 31,
+      odometer: { dbFiles: 2, allTimeSteps: 80, allTimeTokens: 2_000_000 },
+      sessionWatermarks: [{ id: 'nat_1', steps: 80, tokens: 2_000_000, lastTsMs: clock }],
+      buckets: [],
+    },
+  });
+  const nativeAlerts = await db.all(
+    "SELECT kind, severity FROM integrity_events WHERE member_id = ? AND kind = 'odometer.shrink'",
+    [nativeOnly.member.id],
+  );
+  assert.equal(nativeAlerts.length, 1, 'device without prior Orca history must NEVER bypass odometer.shrink on upgrade');
+  assert.equal(nativeAlerts[0].severity, 'high');
 });

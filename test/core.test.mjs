@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, symlinkSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, linkSync, symlinkSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -18,6 +18,7 @@ import {
   decodeInviteInput,
   applyAccountAttributionFilter,
   defaultConversationRoots,
+  hasLocalHostedConversationDbs,
   defaultDesktopAppStoragePaths,
   defaultIdeStateDbPaths,
   deriveAnonymousDeviceId,
@@ -1939,10 +1940,10 @@ test('physical aliases count once and inaccessible hosted roots do not block bou
   assert.equal((await scanLocalUsage({ home, reader })).readFailed, true);
 });
 
-test('hosted per-root auth verifies local tokens, excludes API-key/other-account stores, honors trustHostedSources, and preserves symlinked ~/.gemini', async (t) => {
+test('bound Orca skips by default despite current OAuth token, honors explicit trustHostedSources opt-in, and T3 keeps per-root auth', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'agy-hosted-auth-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
-  const now = Date.now();
+  const now = Math.floor(Date.now() / 3_600_000) * 3_600_000 + 60_000;
   const familyEmail = 'alice@family.example';
   const personalEmail = 'alice.personal@other.example';
   const expectedHash = hashEmailSha256(familyEmail);
@@ -1976,7 +1977,7 @@ test('hosted per-root auth verifies local tokens, excludes API-key/other-account
   writeStepDb(join(t3OtherApp, 'conversations'), 'other.db', 4);
   writeFileSync(join(t3OtherApp, 'acp_token.json'), JSON.stringify({ id_token: makeJwt(personalEmail) }));
 
-  // 4. Orca slot with copied token file matching family email -> verified automatically.
+  // 4. A matching token only identifies the current login, even after a family/personal/family switch.
   const orcaFileSlot = join(home, 'orca', 'agy-sessions', 'a'.repeat(32));
   writeStepDb(join(orcaFileSlot, 'conversations'), 'file-slot.db', 3);
   writeFileSync(
@@ -1984,13 +1985,13 @@ test('hosted per-root auth verifies local tokens, excludes API-key/other-account
     'go-keyring-base64:' + Buffer.from(JSON.stringify({ id_token: makeJwt(familyEmail) })).toString('base64'),
   );
 
-  // 5. Orca slot without token file (macOS/Windows Keychain mode) -> unverified by default, included on opt-in.
+  // 5. Orca slot without token file (macOS/Windows Keychain mode) -> unknown even with opt-in.
   const orcaKeychainSlot = join(home, 'orca', 'agy-sessions', 'b'.repeat(32));
   writeStepDb(join(orcaKeychainSlot, 'conversations'), 'keychain-slot.db', 6);
 
   const roots = defaultConversationRoots(home, { env: { ORCA_USER_DATA_PATH: join(home, 'orca') } });
 
-  // Default bound mode (no native login detected at all): verified T3 + file-token Orca are uploaded cleanly!
+  // Default bound mode (no native login detected at all): only verified T3 is attributable.
   const defRes = await buildSyncPayload({
     home,
     roots,
@@ -2004,14 +2005,14 @@ test('hosted per-root auth verifies local tokens, excludes API-key/other-account
   assert.equal(defRes.payload.account.source, 'hosted-token');
   assert.deepEqual(
     defRes.payload.buckets.map((b) => [b.source, b.steps]),
-    [['orca', 3], ['t3code', 2]],
+    [['t3code', 2]],
   );
-  assert.equal(defRes.stats.skippedHostedDbs, 1);
+  assert.equal(defRes.stats.skippedHostedDbs, 2);
   assert.deepEqual(defRes.stats.skippedHostedSources, ['orca']);
   assert.equal(defRes.scan.complete, true);
   assert.equal(typeof defRes.payload.usageThroughAt, 'number');
 
-  // Opt-in trustHostedSources with matching active login includes Keychain Orca slot too (still excludes API-key & other-account).
+  // Explicit trustHostedSources opt-in with matching active login includes Orca slots (still excluding API-key & other-account).
   const trustedMatch = await buildSyncPayload({
     home,
     roots,
@@ -2027,7 +2028,7 @@ test('hosted per-root auth verifies local tokens, excludes API-key/other-account
   );
   assert.equal(trustedMatch.stats.skippedHostedDbs, 0);
 
-  // Opt-in trustHostedSources while active login is mismatched pauses unverified Orca via ledger, while keeping verified T3!
+  // Even with trustHostedSources enabled, a mismatched active login pauses unverified Orca via ledger while keeping verified T3.
   const trustedMismatch = await buildSyncPayload({
     home,
     roots,
@@ -2041,6 +2042,59 @@ test('hosted per-root auth verifies local tokens, excludes API-key/other-account
     trustedMismatch.payload.buckets.map((b) => [b.source, b.steps]),
     [['t3code', 2]],
   );
+
+  // Default bound mode (trustHostedSources off): warm cache, aliases (including hard links),
+  // native-only filtered scans, and full rescans MUST all exclude Orca and scrub stale Orca ledger/hash keys.
+  const nativeDir = join(home, 'native');
+  mkdirSync(nativeDir);
+  linkSync(join(orcaFileSlot, 'conversations', 'file-slot.db'), join(nativeDir, 'alias.db'));
+  roots.push({ source: 'cli', dir: nativeDir });
+  const unbound = await buildSyncPayload({ home, roots, now, activeEmailHash: '', refreshPersonalQuota: false });
+  assert.equal(unbound.scan.entries.filter(e => e.source === 'orca').length, 9);
+  const key = `${Math.floor(now / 3_600_000) * 3_600_000}|orca|fixture`;
+  for (const sourceFilter of ['all', 'cli']) {
+    const result = await buildSyncPayload({
+      home, roots, now, sourceFilter, expectedEmailHash: expectedHash, activeEmailHash: personalHash,
+      trustHostedSources: false, refreshPersonalQuota: false, fullSync: sourceFilter === 'cli',
+      fileCache: unbound.scan.nextCache, syncedHashes: { [key]: 'old' },
+      accountLedger: { initialized: true, expectedEmailHash: expectedHash, lastRaw: { [key]: {} }, excluded: { [key]: {} } },
+    });
+    const evidence = [];
+    result.scan.visitCountedSteps(e => evidence.push(e.source));
+    assert.deepEqual(evidence, sourceFilter === 'all' ? ['t3code', 't3code'] : []);
+    assert.equal(result.scan.odometer.allTimeSteps, evidence.length);
+    assert.equal(result.scan.odometer.dbFiles, sourceFilter === 'all' ? 1 : 0);
+    assert.equal(result.nextSyncedHashes[key], undefined);
+    assert.equal(result.nextAccountLedger.lastRaw[key], undefined);
+    assert.equal(result.nextAccountLedger.excluded[key], undefined);
+    if (sourceFilter === 'all') assert.deepEqual(result.payload.sessionWatermarks.map(w => w.steps), [2]);
+  }
+
+  // A standalone file symlink can point outside the discovered slots: excluded by default, labeled 'orca' when explicitly trusted.
+  if (process.platform !== 'win32') {
+    const aliasHome = join(home, 'alias-only');
+    const aliasDir = join(aliasHome, '.gemini', 'antigravity-cli', 'conversations');
+    mkdirSync(aliasDir, { recursive: true });
+    symlinkSync(join(orcaFileSlot, 'conversations', 'file-slot.db'), join(aliasDir, 'alias.db'));
+    assert.equal(hasLocalHostedConversationDbs(aliasHome, { env: {} }), true);
+    const aliasDefault = await scanLocalUsage({ home, roots: [{ source: 'cli', dir: aliasDir }],
+      expectedEmailHash: expectedHash, trustHostedSources: false });
+    assert.equal(aliasDefault.odometer.dbFiles, 0);
+    assert.deepEqual(aliasDefault.entries, []);
+    const aliasTrusted = await scanLocalUsage({ home, roots: [{ source: 'cli', dir: aliasDir }],
+      expectedEmailHash: expectedHash, trustHostedSources: true });
+    assert.equal(aliasTrusted.odometer.dbFiles, 1);
+    assert.ok(aliasTrusted.entries.every((e) => e.source === 'orca'), 'opted-in standalone Orca symlink keeps source=orca');
+  }
+
+  // Only the Orca opt-in is removed. Both other unverified hosted sources still follow trust.
+  const otherRoots = ['acp', 't3code'].map(source => ({ source, dir: join(home, source, 'conversations') }));
+  for (const { dir } of otherRoots) writeStepDb(dir, 'trusted.db', 1);
+  const trustedOthers = await buildSyncPayload({
+    home, roots: otherRoots, now, expectedEmailHash: expectedHash, activeEmailHash: expectedHash,
+    trustHostedSources: true, refreshPersonalQuota: false,
+  });
+  assert.deepEqual(trustedOthers.payload.buckets.map(b => b.source), ['acp', 't3code']);
 
   // Benign symlinked ~/.gemini (dotfile manager / external disk) stays native and complete under bound mode.
   const dotHome = mkdtempSync(join(tmpdir(), 'agy-dot-symlink-'));
@@ -2070,7 +2124,131 @@ test('hosted per-root auth verifies local tokens, excludes API-key/other-account
   const orcaOnly = await scanLocalUsage({ home: migHome, roots: migRoots, sourceFilter: 'orca', fileCache: initial.nextCache });
   assert.ok(orcaOnly.entries.length > 0);
   assert.ok(orcaOnly.entries.every((e) => e.source === 'orca'));
+  // Audit #6A: Subsequent scan on migrated Orca DB (mixed 'cli' + 'orca' entries) MUST hit scan cache instead of thrashing!
+  const migSecond = await scanLocalUsage({ home: migHome, roots: migRoots, fileCache: initial.nextCache });
+  const migThird = await scanLocalUsage({ home: migHome, roots: migRoots, fileCache: migSecond.nextCache });
+  assert.equal(migThird.cachedDbs, 1, 'Audit #6A: migrated Orca DB must hit cache on subsequent scans');
+  assert.equal(migThird.scannedDbs, 0);
+
+  // Audit #4, #5A, #5B, #6B, #7:
+  const advHome = mkdtempSync(join(tmpdir(), 'agy-orca-adv-'));
+  t.after(() => rmSync(advHome, { recursive: true, force: true }));
+  const advCli = join(advHome, '.gemini', 'antigravity-cli', 'conversations');
+  const advApiT3 = join(advHome, '.t3', 'userdata', 'providers', 'antigravity', 'd'.repeat(64), 'antigravity-acp');
+  const advApiOrca = join(advHome, 'orca', 'agy-sessions', 'e'.repeat(32));
+  const advMatchOrca = join(advHome, 'orca', 'agy-sessions', '9'.repeat(32));
+  writeStepDb(advCli, 'own.db', 2);
+  writeStepDb(join(advApiT3, 'conversations'), 't3-api.db', 4);
+  writeFileSync(join(advApiT3, 'settings.json'), JSON.stringify({ auth: { type: 'gemini-api-key' } }));
+  writeStepDb(join(advApiOrca, 'conversations'), 'orca-api.db', 5);
+  writeFileSync(join(advApiOrca, 'conversations', 'orca-api.db.migrating'), '');
+  writeFileSync(join(advApiOrca, 'settings.json'), JSON.stringify({ auth: { type: 'gemini-api-key' } }));
+  writeStepDb(join(advMatchOrca, 'conversations'), 'orca-ok.db', 3);
+  // Hardlink API-key T3 and migrating API-key Orca into native CLI
+  linkSync(join(advApiT3, 'conversations', 't3-api.db'), join(advCli, 'hard-t3.db'));
+  linkSync(join(advApiOrca, 'conversations', 'orca-api.db'), join(advCli, 'hard-orca.db'));
+  const advRoots = [
+    { source: 'cli', dir: advCli },
+    { source: 't3code', rootId: 'd'.repeat(64), dir: join(advApiT3, 'conversations') },
+    { source: 'orca', rootId: 'e'.repeat(32), dir: join(advApiOrca, 'conversations') },
+    { source: 'orca', rootId: '9'.repeat(32), dir: join(advMatchOrca, 'conversations') },
+  ];
+  // #4 + #5B: sourceFilter='cli' (with trustHostedSources=true AND false) excludes hard-linked API-key T3 and migrating API-key Orca,
+  //           and does NOT inflate skippedHostedDbs for non-matching 'orca' roots!
+  const filtUntrusted = await scanLocalUsage({ home: advHome, roots: advRoots, sourceFilter: 'cli', expectedEmailHash: expectedHash, trustHostedSources: false });
+  assert.equal(filtUntrusted.entries.length, 2, 'Audit #4: filtered cli scan excludes hard-linked API-key T3 & Orca');
+  assert.equal(filtUntrusted.skippedHostedDbs, 0, 'Audit #4: filtered cli scan must not count skipped non-matching Orca DBs');
+  const filtTrusted = await scanLocalUsage({ home: advHome, roots: advRoots, sourceFilter: 'cli', expectedEmailHash: expectedHash, trustHostedSources: true });
+  assert.equal(filtTrusted.entries.length, 2, 'Audit #5B: migrating hard-link inside API-key Orca must stay excluded even with trustHostedSources=true');
+
+  if (process.platform !== 'win32') {
+    // #5A: Same-priority hosted dir symlink (acp/conversations -> api-key t3code/conversations) must check target auth, NOT symlink parent token!
+    const advAcpParent = join(advHome, '.gemini', 'antigravity-acp');
+    mkdirSync(advAcpParent, { recursive: true });
+    writeFileSync(join(advAcpParent, 'antigravity-oauth-token'), JSON.stringify({ id_token: makeJwt(familyEmail) }));
+    symlinkSync(join(advApiT3, 'conversations'), join(advAcpParent, 'conversations'));
+    const acpSpoof = await scanLocalUsage({
+      home: advHome,
+      roots: [{ source: 'acp', dir: join(advAcpParent, 'conversations') }],
+      expectedEmailHash: expectedHash,
+      trustHostedSources: true,
+    });
+    assert.equal(acpSpoof.entries.length, 0, 'Audit #5A: hosted dir symlink must inspect real target settings.json, not symlink parent token');
+
+    // #6B + #7: Standalone Orca symlink cached while unbound stays source='orca' after binding + trustHostedSources=true,
+    //           AND is excluded from odometer/verifiedHostedSources under sourceFilter='cli'!
+    const symCli = join(advHome, 'sym-cli', 'conversations');
+    mkdirSync(symCli, { recursive: true });
+    symlinkSync(join(advMatchOrca, 'conversations', 'orca-ok.db'), join(symCli, 'sym-orca.db'));
+    const unboundSym = await scanLocalUsage({ home: advHome, roots: [{ source: 'cli', dir: symCli }] });
+    assert.ok(unboundSym.entries.every((e) => e.source === 'orca'), 'Audit #6B: standalone Orca symlink classified as orca even when unbound');
+    const boundSymWarm = await scanLocalUsage({
+      home: advHome,
+      roots: [{ source: 'cli', dir: symCli }],
+      expectedEmailHash: expectedHash,
+      trustHostedSources: true,
+      fileCache: unboundSym.nextCache,
+    });
+    assert.equal(boundSymWarm.entries.length, 3);
+    assert.ok(boundSymWarm.entries.every((e) => e.source === 'orca'), 'Audit #6B: warm cache must keep standalone Orca symlink as source=orca');
+    const boundSymCliOnly = await scanLocalUsage({
+      home: advHome,
+      roots: [{ source: 'cli', dir: symCli }],
+      sourceFilter: 'cli',
+      expectedEmailHash: expectedHash,
+      trustHostedSources: true,
+    });
+    assert.equal(boundSymCliOnly.entries.length, 0);
+    assert.equal(boundSymCliOnly.odometer.dbFiles, 0, 'Audit #7: non-matching standalone hosted symlink must not inflate odometer.dbFiles');
+    assert.equal(boundSymCliOnly.scannedDbs, 0);
+    assert.deepEqual(boundSymCliOnly.verifiedHostedSources, []);
+  }
 });
+
+for (const alias of ['migrating hard link', 'cross-volume symlink']) {
+  test('bound Orca default mode excludes ' + alias + ' without excluding a separate CLI database', async t => {
+    const migrating = alias === 'migrating hard link';
+    if (!migrating && process.platform === 'win32') return t.skip('File symlinks require Windows privileges');
+    const home = mkdtempSync(join(tmpdir(), 'agy-orca-alias-'));
+    t.after(() => rmSync(home, { recursive: true, force: true }));
+    const cli = join(home, '.gemini', 'antigravity-cli', 'conversations');
+    const parent = migrating ? join(home, 'orca', 'agy-sessions') : join(home, '.gemini', 'sessions');
+    const orca = join(parent, 'a'.repeat(32), 'conversations');
+    const now = Date.now();
+    const hash = hashEmailSha256('fixture@family.test');
+    function createDb(dir, count) {
+      mkdirSync(dir, { recursive: true });
+      const path = join(dir, 'original.db');
+      const db = new DatabaseSync(path);
+      db.exec('CREATE TABLE steps (step_type INTEGER, status INTEGER, metadata BLOB)');
+      const insert = db.prepare('INSERT INTO steps VALUES (15, 3, ?)');
+      for (let i = 0; i < count; i++) insert.run(makeStepMetadata({ tsMs: now, input: count * 100 + i }));
+      db.close();
+      return path;
+    }
+    createDb(cli, 2);
+    const file = createDb(orca, migrating ? 3 : 8);
+    if (migrating) writeFileSync(file + '.migrating', '');
+    (migrating ? linkSync : symlinkSync)(file, join(cli, 'alias.db'));
+    const env = { ORCA_USER_DATA_PATH: join(home, 'orca') };
+    const roots = defaultConversationRoots(home, { env });
+    // Default bound mode (trustHostedSources off): excludes Orca alias cleanly while keeping separate CLI DB
+    const { payload } = await buildSyncPayload({ home, roots, now, expectedEmailHash: hash,
+      activeEmailHash: hash, trustHostedSources: false, refreshPersonalQuota: false });
+    assert.deepEqual(payload.buckets.map(b => [b.source, b.steps]), [['cli', 2]]);
+    assert.equal(payload.odometer.dbFiles, 1);
+    assert.equal(hasLocalHostedConversationDbs(home, { env }), true);
+    // Cross-volume symlink under explicit trustHostedSources=true keeps source='orca' instead of mislabeling as 'cli'
+    if (!migrating) {
+      const trusted = await buildSyncPayload({ home, roots, now, expectedEmailHash: hash,
+        activeEmailHash: hash, trustHostedSources: true, refreshPersonalQuota: false });
+      assert.deepEqual(
+        trusted.payload.buckets.map((b) => [b.source, b.steps]).sort((a, b) => a[0].localeCompare(b[0])),
+        [['cli', 2], ['orca', 8]],
+      );
+    }
+  });
+}
 
 test('Orca cross-volume fallback uses the Windows runtime user profile', (t) => {
   const home = mkdtempSync(join(tmpdir(), 'agy-volumes-'));
@@ -2582,4 +2760,183 @@ test('t3code and acp forked conversation DBs deduplicate inherited steps, genera
     built.payload.buckets.map((b) => [b.source, b.steps]),
     [['acp', 3], ['t3code', 8]],
   );
+});
+
+test('v0.7.11 client P0-2, P0-4 & P2-10: Windows statusLine tap, Desktop App vs 2.x IDE source split, antigravity-cli token, expired bucket prune, and clock-jump guard', async (t) => {
+  const {
+    buildStatusLineTapCommand,
+    isManagedStatusLineCommand,
+    installStatusLineTap,
+    uninstallStatusLineTap,
+    inspectStatusLineTap,
+    ingestStatusLineQuotaPayload,
+    extractLocalSubscriptionQuota,
+    readLocalAntigravityCredential,
+    claimAutoSyncSlot,
+  } = await import('../packages/core/src/index.mjs');
+  const { DatabaseSync } = await import('node:sqlite');
+
+  // 1. P0-2: Windows statusLine command uses argv replacement (not argv.push) and auto-heals legacy broken commands
+  const winCmd = buildStatusLineTapCommand('C:\\Program Files\\nodejs\\node.exe', 'C:\\Users\\Alice\\agy-family.mjs', 'win32');
+  assert.ok(winCmd.includes("process.argv=['node','agy-family','hook-run','statusline']"));
+  assert.equal(isManagedStatusLineCommand(winCmd), true);
+
+  const legacyBrokenWinCmd =
+    'call "C:\\Program Files\\nodejs\\node.exe" -e "process.argv.push(\'hook-run\',\'statusline\');import(Buffer.from(\'ZmlsZTovLy9DOi9hZ3ktZmFtaWx5Lm1qcw==\',\'base64\').toString())"';
+  assert.equal(isManagedStatusLineCommand(legacyBrokenWinCmd), true, 'must recognize legacy broken Windows statusLine command');
+
+  const slHome = mkdtempSync(join(tmpdir(), 'agf-win-sl-'));
+  t.after(() => rmSync(slHome, { recursive: true, force: true }));
+  const agySettingsDir = join(slHome, '.gemini', 'antigravity-cli');
+  const agfCfgDir = join(slHome, '.config', 'agy-family');
+  mkdirSync(agySettingsDir, { recursive: true });
+  mkdirSync(agfCfgDir, { recursive: true });
+  // Simulate corrupted legacy install where both settings.json and statusline-chain.json held the broken tap
+  writeFileSync(
+    join(agySettingsDir, 'settings.json'),
+    JSON.stringify({ statusLine: { type: 'command', command: legacyBrokenWinCmd, enabled: true } }),
+  );
+  writeFileSync(
+    join(agfCfgDir, 'statusline-chain.json'),
+    JSON.stringify({ command: legacyBrokenWinCmd, enabled: true, type: 'command' }),
+  );
+  const healed = installStatusLineTap({
+    home: slHome,
+    executable: 'C:\\nodejs\\node.exe',
+    cliPath: 'C:\\Users\\Alice\\agy-family.mjs',
+    platform: 'win32',
+  });
+  assert.equal(healed.chained, false, 'corrupted self-chain must be auto-healed rather than re-chained');
+  assert.equal(inspectStatusLineTap({ home: slHome }).installed, true);
+  assert.equal(inspectStatusLineTap({ home: slHome }).chained, false);
+  const removed = uninstallStatusLineTap({ home: slHome });
+  assert.equal(removed.restored, true);
+  assert.equal(JSON.parse(readFileSync(join(agySettingsDir, 'settings.json'), 'utf8')).statusLine, undefined);
+
+  // 2. P0-4: Coexisting Desktop App (`personal`) + Antigravity 2.x IDE (`family`) in the SAME hour & model
+  const coexHome = mkdtempSync(join(tmpdir(), 'agf-coex-split-'));
+  t.after(() => rmSync(coexHome, { recursive: true, force: true }));
+  const famEmail = 'family-coex@gmail.com';
+  const perEmail = 'personal-coex@gmail.com';
+  const famHash = hashEmailSha256(famEmail);
+  const perHash = hashEmailSha256(perEmail);
+
+  const appDir = join(coexHome, '.gemini', 'antigravity', 'conversations');
+  const ideDir = join(coexHome, '.gemini', 'antigravity-ide', 'conversations');
+  mkdirSync(appDir, { recursive: true });
+  mkdirSync(ideDir, { recursive: true });
+
+  const now = Date.now();
+  const hourTs = Math.floor(now / 3_600_000) * 3_600_000 + 60_000;
+  const writeStepDb = (dbPath, inputTokens) => {
+    const d = new DatabaseSync(dbPath);
+    d.exec('CREATE TABLE steps (step_type INTEGER, status INTEGER, metadata BLOB)');
+    const meta = makeStepMetadata({ tsMs: hourTs, input: inputTokens, output: 1000, cacheRead: 0 });
+    d.prepare('INSERT INTO steps VALUES (15, 3, ?)').run(meta);
+    d.close();
+  };
+  writeStepDb(join(appDir, 'app1.db'), 80_000);
+  writeStepDb(join(ideDir, 'ide1.db'), 30_000);
+
+  // Desktop App signed into personal account (`app_storage.json`), 2.x IDE signed into family account (`state.vscdb`)
+  const appSupportDir =
+    process.platform === 'darwin'
+      ? join(coexHome, 'Library', 'Application Support', 'Antigravity')
+      : process.platform === 'win32'
+        ? join(process.env.APPDATA || join(coexHome, 'AppData', 'Roaming'), 'Antigravity')
+        : join(coexHome, '.config', 'Antigravity');
+  // Test directly via applyAccountAttributionFilter + scanner tagging so it's 100% OS-independent
+  const scan = await scanLocalUsage({
+    home: coexHome,
+    roots: [
+      { source: 'desktop', dir: appDir },
+      { source: 'desktop', rootId: 'ide', dir: ideDir },
+    ],
+  });
+  assert.equal(scan.entries.length, 2);
+  assert.equal(scan.entries.find((e) => e.input === 80_000).surface, 'desktopApp');
+  assert.equal(scan.entries.find((e) => e.input === 30_000).surface, 'ide');
+
+  const rawBuckets = aggregateHourlyBuckets(scan.entries, { now, preserveSurface: true });
+  assert.equal(rawBuckets.length, 2, 'preserveSurface must keep desktopApp and ide separate before attribution');
+
+  // Board A (family): keeps ONLY ide (30k), excludes desktopApp (80k)
+  const boardA = applyAccountAttributionFilter(rawBuckets, {
+    expectedEmailHash: famHash,
+    activeEmailHash: famHash,
+    activeBySource: { desktop: famHash, desktopApp: perHash, ide: famHash, cli: null },
+    now,
+  });
+  assert.equal(boardA.buckets.length, 1);
+  assert.equal(boardA.buckets[0].source, 'desktop');
+  assert.equal(boardA.buckets[0].surface, undefined, 'output buckets must strip internal surface tag');
+  assert.equal(boardA.buckets[0].inputTokens, 30_000, 'personal Desktop App usage must NOT leak into family board');
+
+  // Board B (personal, multi-group): keeps ONLY desktopApp (80k), excludes ide (30k) -> zero double-billing!
+  const boardB = applyAccountAttributionFilter(rawBuckets, {
+    expectedEmailHash: perHash,
+    activeEmailHash: perHash,
+    activeBySource: { desktop: perHash, desktopApp: perHash, ide: famHash, cli: null },
+    now,
+  });
+  assert.equal(boardB.buckets.length, 1);
+  assert.equal(boardB.buckets[0].inputTokens, 80_000, 'multi-group Board B must only bill Desktop App usage');
+
+  // Same account on both Desktop App & 2.x IDE merges cleanly into one `desktop` bucket (110k)
+  const bothSame = applyAccountAttributionFilter(rawBuckets, {
+    expectedEmailHash: famHash,
+    activeEmailHash: famHash,
+    activeBySource: { desktop: famHash, desktopApp: famHash, ide: famHash, cli: null },
+    now,
+  });
+  assert.equal(bothSame.buckets.length, 1);
+  assert.equal(bothSame.buckets[0].inputTokens, 110_000);
+
+  // 3. P2-10: antigravity-cli/antigravity-oauth-token fallback + expired bucket prune + MAX_CACHE_AGE_MS + clock jump
+  const cliTokDir = join(coexHome, '.gemini', 'antigravity-cli');
+  mkdirSync(cliTokDir, { recursive: true });
+  const fakeJwt = `hdr.${Buffer.from(JSON.stringify({ email: famEmail })).toString('base64url')}.sig`;
+  writeFileSync(
+    join(cliTokDir, 'antigravity-oauth-token'),
+    JSON.stringify({ access_token: 'ya29.test', refresh_token: '1//test', id_token: fakeJwt }),
+  );
+  const cred = readLocalAntigravityCredential({ home: coexHome, readKeyring: false, expectedEmailHash: famHash });
+  assert.equal(cred?.emailHash, famHash, 'must read antigravity-cli/antigravity-oauth-token');
+
+  // Expired cached bucket omitted by fresh payload must be dropped, and stale >6h cache returns null
+  ingestStatusLineQuotaPayload(
+    {
+      emailHash: famHash,
+      quota: {
+        'gemini-5h': { remaining_fraction: 0.4, reset_time: new Date(now - 60_000).toISOString() },
+        'gemini-weekly': { remaining_fraction: 0.8, reset_time: new Date(now + 3 * 86_400_000).toISOString() },
+      },
+    },
+    { home: coexHome, now: now - 300_000 },
+  );
+  ingestStatusLineQuotaPayload(
+    {
+      emailHash: famHash,
+      quota: {
+        'gemini-weekly': { remaining_fraction: 0.78, reset_time: new Date(now + 3 * 86_400_000).toISOString() },
+      },
+    },
+    { home: coexHome, now },
+  );
+  const freshQ = extractLocalSubscriptionQuota({ home: coexHome, expectedEmailHash: famHash, now });
+  assert.equal(freshQ.buckets['gemini-5h'], undefined, 'expired cached bucket omitted by fresh payload must not be preserved');
+  assert.equal(freshQ.buckets['gemini-weekly'].remainingFraction, 0.78);
+  const staleQ = extractLocalSubscriptionQuota({ home: coexHome, expectedEmailHash: famHash, now: now + 7 * 3_600_000 });
+  assert.equal(staleQ, null, 'cache older than MAX_CACHE_AGE_MS (6h) must return null');
+
+  // Backward clock jump must not freeze auto-sync slot OR leave future lastCompletedAt causing sync storm (Audit #6)
+  const { noteAutoSyncCompleted, msUntilNextAutoSync } = await import('../packages/core/src/index.mjs');
+  claimAutoSyncSlot({ home: coexHome, now: now + 600_000 });
+  noteAutoSyncCompleted({ home: coexHome, now: now + 600_000 });
+  const afterBackJump = claimAutoSyncSlot({ home: coexHome, now });
+  assert.equal(afterBackJump.claimed, true, 'backward clock jump must not freeze auto-sync');
+  const immediateRetry = claimAutoSyncSlot({ home: coexHome, now: now + 1000 });
+  assert.equal(immediateRetry.claimed, false, 'Audit #6: after backward clock recovery, next turn 1s later must throttle cleanly (no storm)');
+  assert.ok(msUntilNextAutoSync({ home: coexHome, now: now + 1000 }) > 0, 'Audit #6: msUntilNextAutoSync must be positive after recovery');
+  assert.ok(appSupportDir.length > 0);
 });

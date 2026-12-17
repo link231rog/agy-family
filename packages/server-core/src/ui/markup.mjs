@@ -7,7 +7,7 @@ export function renderBodyMarkup({ safeTitle, faviconSvg }) {
   <div class="brand-cluster">
     <div class="brand-mark" aria-hidden="true">${faviconSvg}</div>
     <h1 class="brand-title" id="boardTitle">${safeTitle}</h1>
-    <button type="button" class="version-pill mono" id="boardVersionBadge" title="当前版本 v0.7.10 · 点击查看更新方式">v0.7.10</button>
+    <button type="button" class="version-pill mono" id="boardVersionBadge" title="当前版本 v0.7.16 · 点击查看更新方式">v0.7.16</button>
     <span class="sync-pill">
       <span class="sync-dot" id="syncDot"></span>
       <span id="updatedLine">--:--</span>
@@ -216,7 +216,7 @@ export function renderBodyMarkup({ safeTitle, faviconSvg }) {
     <span class="foot-right mono">
       <a class="foot-link" id="footerGithubLink" href="https://github.com/xy-tuoren/agy-family" target="_blank" rel="noopener noreferrer">GitHub</a>
       <span aria-hidden="true">·</span>
-      <span id="footerVersion">agy-family v0.7.10 · MIT</span>
+      <span id="footerVersion">agy-family v0.7.16 · MIT</span>
     </span>
   </footer>
 </main>
@@ -262,7 +262,7 @@ export function renderBodyMarkup({ safeTitle, faviconSvg }) {
       </div>
       <div>
         <button class="btn btn-sm" id="adminLockBtn" style="width:100%;display:none" data-i18n="lock">锁定退出</button>
-        <button type="button" class="sidebar-ver mono" id="adminSidebarVersion" title="点击查看版本与更新">v0.7.10</button>
+        <button type="button" class="sidebar-ver mono" id="adminSidebarVersion" title="点击查看版本与更新">v0.7.16</button>
       </div>
     </aside>
 
@@ -351,15 +351,19 @@ export function renderBodyMarkup({ safeTitle, faviconSvg }) {
         <!-- Tab 2: Master Subscription Quota -->
         <div class="tab-pane" id="pane-master">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;flex-wrap:wrap">
-            <div class="sec-h" data-i18n="masterQuotaHead" style="margin:0">主号实时订阅额度</div>
+            <div class="sec-h" data-i18n="masterQuotaHead" style="margin:0">订阅额度与采集时间</div>
             <button type="button" class="btn btn-sm btn-danger" id="clearMasterQuotaBtn" style="display:none" data-i18n="clearMasterQuota">清除记录</button>
           </div>
           <div id="adminMasterQuotaView"></div>
 
-          <div class="sec-h" data-i18n="masterQuickSyncHead">立即同步订阅额度</div>
+          <div class="mq-refresh-row">
+            <div class="sec-h" data-i18n="masterQuickSyncHead" style="margin:0">刷新订阅额度</div>
+            <button type="button" class="btn btn-primary btn-sm" id="requestQuotaRefreshBtn" data-i18n="requestQuotaRefresh">请求主号刷新</button>
+          </div>
+          <div id="quotaRefreshState" role="status" aria-live="polite"></div>
           <div class="guide-card" style="margin-bottom:0">
             <div style="font-size:12px;color:var(--body);line-height:1.55" id="masterCliGuideDesc">
-              已加入家庭组的成员（桌面 IDE 与 CLI 通用）会在每次自动同步时随用量一并上传 5h / 每周订阅余量，并按「配额与规则」中的同步间隔自动刷新。如需立刻强制刷新并上传，在任意已加入电脑运行：
+              主号设备下次同步时领取刷新请求，10 分钟内有效。也可以在已绑定的主号或成员电脑上运行下方命令。
             </div>
             <div style="display:flex;align-items:center;gap:8px;margin-top:8px">
               <div class="code-block mono" style="flex:1;margin:0" id="masterCliCmd">agy-family sync --refresh-quota</div>

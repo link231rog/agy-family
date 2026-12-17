@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
   bucketFingerprint, bucketKey, decodeInviteInput, fetchMemberIdentity, getOrCreateSharedDeviceId,
-  hasLocalHostedConversationDbs, normalizeSha256Hex, pushSyncPayload, readMasterConfig, sameBoardUrl, toHourBucketMs,
+  hasLocalHostedConversationDbs, normalizeSha256Hex, pushSyncPayload, readMasterConfig, removeQuotaProfile, sameBoardUrl, toHourBucketMs,
 } from '../../core/src/index.mjs';
 
 import { captureUnconfirmed, pruneReplayRecords, reconcileReplayTotals } from './replay-totals.mjs';
@@ -247,11 +247,21 @@ export function findMembershipBySelector(memberships, selector = '') {
   return partial.length === 1 ? partial[0] : null;
 }
 
-export function resolveMembershipForAccount(memberships, { activeHash = '', activeBySource = null, surface = '' } = {}) {
+export function resolveMembershipForAccount(
+  memberships,
+  { activeHash = '', activeBySource = null, surface = '', strictSurface = false } = {},
+) {
   const list = Array.isArray(memberships) ? memberships.filter((m) => m && m.url) : [];
   if (list.length === 0) return { membership: null, matched: false, reason: 'empty', activeHash: '' };
-  const surfaceRaw =
-    surface === 'ide'
+  const surfaceRaw = strictSurface
+    ? surface === 'ide'
+      ? activeBySource?.ide || ''
+      : surface === 'desktop'
+        ? activeBySource?.desktopApp || activeBySource?.desktop || ''
+        : surface === 'cli'
+          ? activeBySource?.cli || ''
+          : activeHash || activeBySource?.cli || activeBySource?.desktop || activeBySource?.ide
+    : surface === 'ide'
       ? activeBySource?.ide || activeBySource?.desktop || activeHash
       : surface === 'desktop'
         ? activeBySource?.desktopApp || activeBySource?.desktop || activeHash
@@ -364,6 +374,9 @@ function pruneDepartedQuotaAuth(home, departedHashes = [], remainingMemberships 
     if (masterHash) keep.add(masterHash);
   } catch {
     // Ignore unreadable master config.
+  }
+  for (const emailHash of cleanDeparted) {
+    if (!keep.has(emailHash)) removeQuotaProfile({ home, emailHash });
   }
   const authPath = join(clientConfigDir(home), 'family-quota-auth.json');
   const saved = readJsonSafe(authPath);
@@ -867,11 +880,13 @@ export function expiredUsageNotice(count, membership = null) {
   return count > 0 ? `有 ${count} 个小时桶超出服务端 400 天接收期限，未能补传。已保存在本机 ${rel}。` : '';
 }
 
-export async function pushClientSync({ cfg, payload, nextSyncedHashes, attributedHashes = nextSyncedHashes, scan, home, fetchFn, assertCurrent }) {
+export async function pushClientSync({ cfg, payload, nextSyncedHashes, attributedHashes = nextSyncedHashes, scan, home, fetchFn, assertCurrent, trustHostedSources }) {
   const dir = resolveMembershipStateDir(home, cfg);
   const path = join(dir, 'synced-hashes.json');
   const pendingPath = join(dir, 'pending-buckets.json');
   const binding = normalizeSha256Hex(cfg.expectedEmailHash);
+  const effectiveTrustHosted = trustHostedSources !== undefined ? Boolean(trustHostedSources) : Boolean(cfg?.trustHostedSources);
+  const excludeOrca = Boolean(binding && !effectiveTrustHosted);
   const scope = JSON.stringify([pendingScope(cfg), cfg.memberId || '', payload.deviceId, binding]);
   const saved = readJsonSafe(pendingPath);
   const payloadPath = join(dir, 'last-payload.json');
@@ -900,7 +915,7 @@ export async function pushClientSync({ cfg, payload, nextSyncedHashes, attribute
   }
   // Only verified local scans may extend a prior device/account observation.
   const canReplay = !binding || (payload.account?.status === 'verified' && payload.account.emailHash === binding);
-  const fresh = payload.buckets.filter(bucket => !expired.has(bucketKey(bucket)));
+  const fresh = payload.buckets.filter(bucket => !expired.has(bucketKey(bucket)) && !(excludeOrca && bucket.source === 'orca'));
   for (const key of expired.keys()) pending.delete(key);
   const basisPath = join(dir, 'replay-totals.json');
   const savedBasis = readJsonSafe(basisPath);
@@ -910,7 +925,17 @@ export async function pushClientSync({ cfg, payload, nextSyncedHashes, attribute
     else rmSync(basisPath, { force: true });
   };
   assertCurrent?.();
-  const pruned = pruneReplayRecords(bases);
+  let pruned = pruneReplayRecords(bases);
+  // When Orca is excluded (bound mode default or after turning trust-hosted off), purge any
+  // old pending/426/replay Orca entries so mixed totals never flush alongside native buckets.
+  if (excludeOrca) {
+    for (const [key, bucket] of pending) if (bucket.source === 'orca') pending.delete(key);
+    for (const key of Object.keys(bases)) {
+      if (key.split('|', 2)[1] !== 'orca') continue;
+      delete bases[key];
+      pruned = true;
+    }
+  }
   if (reconcileReplayTotals(fresh, pending, bases, scan, attributedHashes, canReplay) || pruned || (savedBasis && savedBasis.scope !== scope)) saveBasis();
   const checkpoint = () => {
     if (pending.size) writeJsonAtomic(pendingPath, { scope, buckets: [...pending.values()] }, 0o600);
@@ -919,8 +944,7 @@ export async function pushClientSync({ cfg, payload, nextSyncedHashes, attribute
   assertCurrent?.();
   if (pending.size || saved) checkpoint();
 
-  const deferred = !canReplay && (pending.size > fresh.length ||
-    fresh.some(b => bucketFingerprint(b) !== bucketFingerprint(pending.get(bucketKey(b)))));
+  const deferred = !canReplay && pending.size > 0;
   const outgoing = { ...payload, buckets: canReplay ? [...pending.values()] : fresh };
   if (deferred) {
     delete outgoing.usageThroughAt;
@@ -929,6 +953,7 @@ export async function pushClientSync({ cfg, payload, nextSyncedHashes, attribute
   writeJsonAtomic(payloadPath, outgoing, 0o600);
   const confirmed = { ...nextSyncedHashes };
   for (const key of pending.keys()) delete confirmed[key];
+  for (const b of fresh) delete confirmed[bucketKey(b)];
   for (const key of expired.keys()) delete confirmed[key];
   let result;
   try {
@@ -940,17 +965,18 @@ export async function pushClientSync({ cfg, payload, nextSyncedHashes, attribute
           const key = bucketKey(bucket);
           // The ACK covers the current scan as well when we uploaded larger journaled totals.
           const acknowledged = bucketFingerprint(bucket);
-          if (canReplay && bases[key] && !bases[key].retain && bucketFingerprint(pending.get(key)) === acknowledged) {
+          const pendingBucket = pending.get(key);
+          if (bases[key] && !bases[key].retain && pendingBucket && bucketFingerprint(pendingBucket) === acknowledged) {
             delete bases[key];
             receiptChanged = true;
           }
           confirmed[key] = nextSyncedHashes[key] ?? acknowledged;
-          if (bucketFingerprint(pending.get(key)) === acknowledged) pending.delete(key);
+          if (pendingBucket && bucketFingerprint(pendingBucket) === acknowledged) pending.delete(key);
         }
         if (terminal.length) {
           for (const b of terminal) {
             const key = bucketKey(b);
-            expired.set(key, pending.get(key));
+            expired.set(key, pending.get(key) || b);
             if (bases[key]) { delete bases[key]; receiptChanged = true; }
             pending.delete(key);
           }

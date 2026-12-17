@@ -17,7 +17,7 @@ import { extractLocalSubscriptionQuota, readMasterConfig } from './quota.mjs';
 import { scanLocalUsage } from './scanner.mjs';
 import { isHostedUsageSource, USAGE_SOURCES } from './usage-sources.mjs';
 
-const DEFAULT_CLIENT_VERSION = '0.7.10';
+const DEFAULT_CLIENT_VERSION = '0.7.16';
 
 export function deriveAnonymousDeviceId(seed) {
   const input = String(seed || '').trim() || randomBytes(16).toString('hex');
@@ -89,6 +89,44 @@ export function diffSyncBuckets(buckets, syncedHashes = null, { fullSync = false
   };
 }
 
+// Supply numeric counters only for fully attributable hours. A desktop hour
+// may combine two independently filtered surfaces. Never expose local digests.
+function describeNativeForks(scan, attr, raw, buckets, { sinceMs, now, memberUsageSinceMs }) {
+  if (!scan.complete || attr.hasMismatchSource || !['verified', 'unbound'].includes(attr.accountStatus)) return;
+  const report = { removedSteps: 0, removedTokens: 0, affected: 0 };
+  const copies = scan.nativeCopies || [];
+  if (!copies.length) return report;
+
+  const counters = b => [b.inputTokens, b.outputTokens, b.cacheReadTokens, b.thinkingTokens, b.steps];
+  const excess = new Map(aggregateHourlyBuckets(copies, { sinceMs, now }).map(b => [bucketKey(b), b]));
+  const combined = new Map();
+  for (const b of raw) {
+    const key = bucketKey(b);
+    if (!excess.has(key)) continue;
+    const total = combined.get(key) || [0, 0, 0, 0, 0];
+    counters(b).forEach((value, i) => { total[i] += value; });
+    combined.set(key, total);
+  }
+  for (const b of buckets) {
+    const key = bucketKey(b);
+    const extra = excess.get(key);
+    const total = combined.get(key);
+    if (!extra || !total || counters(b).some((value, i) => value !== total[i])) continue;
+    b.forkCopies = counters(extra);
+    report.affected++;
+    report.removedSteps += extra.steps;
+    report.removedTokens += extra.inputTokens + extra.outputTokens + extra.cacheReadTokens;
+  }
+  if (!report.affected) return;
+  // The odometer spans all history. Include older copies in its aggregate
+  // only when no account exclusion or membership start limits this scan.
+  if (!memberUsageSinceMs && !Object.keys(attr.nextLedger?.excluded || {}).length) {
+    report.removedSteps = copies.length;
+    report.removedTokens = copies.reduce((sum, e) => sum + e.input + e.output + e.cacheRead, 0);
+  }
+  return report;
+}
+
 export async function buildSyncPayload({
   deviceId,
   clientKind = 'cli',
@@ -107,6 +145,7 @@ export async function buildSyncPayload({
   accountLedger = null,
   trustHostedSources = false,
   fullSync = false,
+  resendNativeForks = false,
   lookbackDays = DEFAULT_LOOKBACK_DAYS,
   usageSince = null,
   stateDir = '',
@@ -114,10 +153,13 @@ export async function buildSyncPayload({
   refreshPersonalQuota = true,
   forcePersonalQuota = false,
   personalQuotaFetch = null,
+  personalQuotaTimeoutMs = undefined,
   readKeyring = undefined,
   freshSystemCredential = false,
 } = {}) {
-  if (refreshPersonalQuota !== false) {
+  // Normal scans consume verified snapshots only. Legacy embedders can supply
+  // their own transport explicitly; never initiate an OAuth exchange from a hook.
+  if (refreshPersonalQuota !== false && typeof personalQuotaFetch === 'function') {
     try {
       const mCfg = !expectedEmailHash ? readMasterConfig({ home }) : null;
       const quotaExpectedHash = normalizeSha256Hex(expectedEmailHash || mCfg?.emailHash || '');
@@ -129,6 +171,7 @@ export async function buildSyncPayload({
         force: forcePersonalQuota === true,
         fetchFn: personalQuotaFetch || undefined,
         env: personalQuotaFetch ? {} : undefined,
+        ...(personalQuotaTimeoutMs !== undefined ? { timeoutMs: personalQuotaTimeoutMs } : {}),
         ...(readKeyring !== undefined ? { readKeyring } : {}),
       });
     } catch {
@@ -151,7 +194,7 @@ export async function buildSyncPayload({
     usageSince !== null && usageSince !== undefined && Number.isFinite(Number(usageSince)) && Number(usageSince) > 0
       ? toHourBucketMs(Number(usageSince))
       : null;
-  const allBuckets = aggregateHourlyBuckets(scan.entries, { sinceMs, now });
+  const allBuckets = aggregateHourlyBuckets(scan.entries, { sinceMs, now, preserveSurface: true });
 
   const detected =
     activeEmailHash !== null && activeEmailHash !== undefined
@@ -160,6 +203,8 @@ export async function buildSyncPayload({
           source: 'explicit',
           bySource: {
             desktop: normalizeSha256Hex(activeEmailHash) || null,
+            desktopApp: normalizeSha256Hex(activeEmailHash) || null,
+            ide: normalizeSha256Hex(activeEmailHash) || null,
             cli: normalizeSha256Hex(activeEmailHash) || null,
           },
         }
@@ -214,11 +259,26 @@ export async function buildSyncPayload({
       : attr.buckets;
 
   const useDelta = !fullSync && syncedHashes && typeof syncedHashes === 'object';
-  const diff = diffSyncBuckets(attributedBuckets, useDelta ? syncedHashes : null, { fullSync: !useDelta });
+  const nativeForks = describeNativeForks(scan, attr, allBuckets, attributedBuckets, { sinceMs, now, memberUsageSinceMs });
+  let previous = useDelta ? syncedHashes : null;
+  if (resendNativeForks && previous && nativeForks?.affected) {
+    previous = { ...previous };
+    for (const b of attributedBuckets) if (b.forkCopies) delete previous[bucketKey(b)];
+  }
+  const diff = diffSyncBuckets(attributedBuckets, previous, { fullSync: !useDelta });
+  if (nativeForks) nativeForks.complete = diff.buckets.filter(b => b.forkCopies).length === nativeForks.affected;
   const nextSyncedHashes =
     attr.hasMismatchSource && syncedHashes && typeof syncedHashes === 'object'
       ? { ...syncedHashes, ...diff.nextSyncedHashes }
       : diff.nextSyncedHashes;
+
+  // When bound mode excludes Orca (default, trustHostedSources off), drop prior Orca entries
+  // so old mixed totals cannot carry into later mismatch and delta syncs.
+  if (cleanExpected && !trustHostedSources) {
+    for (const map of [nextSyncedHashes, attr.nextLedger.lastRaw, attr.nextLedger.excluded]) {
+      for (const key of Object.keys(map)) if (key.split('|', 2)[1] === 'orca') delete map[key];
+    }
+  }
 
   const effectiveStatus =
     diff.buckets.length > 0 && cleanExpected && attr.accountStatus === 'mismatch'
@@ -239,7 +299,9 @@ export async function buildSyncPayload({
 
   const rawPlat = typeof process !== 'undefined' ? process.platform : '';
   const platformLabel = rawPlat === 'darwin' ? 'macOS' : rawPlat === 'win32' ? 'Windows' : rawPlat === 'linux' ? 'Linux' : '';
-  const subscriptionQuota = extractLocalSubscriptionQuota({
+  // An unbound seat may be on another board. Never attach the last active
+  // account's quota or a machine-wide master binding to that seat.
+  const subscriptionQuota = cleanExpected && extractLocalSubscriptionQuota({
     home,
     expectedEmailHash: cleanExpected,
     now,
@@ -284,6 +346,7 @@ export async function buildSyncPayload({
       ? { usageThroughAt: now } : {}),
     lookbackDays: Math.max(1, Number(lookbackDays) || DEFAULT_LOOKBACK_DAYS),
     odometer: canSendOdometer ? scan.odometer || { dbFiles: 0, allTimeSteps: 0, allTimeTokens: 0 } : null,
+    ...(nativeForks ? { nativeForks } : {}),
     ...(sessionWatermarks ? { sessionWatermarks } : {}),
     ...(subscriptionQuota ? { subscriptionQuota } : {}),
     buckets: diff.buckets,
@@ -368,6 +431,11 @@ export async function pushSyncPayload({ url, token, payload, fetchFn = globalThi
     const completeBatch = last && acceptedBuckets === offset && !blockingIntegrityBlocked;
     const covered = completeBatch && usageThroughAt;
     const body = { ...common, incompleteSync: Boolean(common.incompleteSync || !completeBatch), ...(last ? { odometer, ...(sessionWatermarks ? { sessionWatermarks } : {}), subscriptionQuota } : {}), ...(covered ? { usageThroughAt } : {}), buckets: batch };
+    // Only the final batch advances the odometer. Earlier chunks may contain
+    // a forked hour, so include the full scan counts for validation only.
+    if (!last && !common.incompleteSync && odometer && common.nativeForks?.affected && batch.some(b => b.forkCopies)) {
+      body.nativeForks = { ...common.nativeForks, scan: odometer };
+    }
     const { acceptedBucketIndexes, integrityBlockedBucketIndexes, ...result } = await postSyncBatch(endpoint, token, body, fetchFn, timeoutMs);
     acceptedBuckets += result.acceptedBuckets;
     integrityBlocked += result.integrityBlocked || 0;

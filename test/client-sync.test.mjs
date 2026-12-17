@@ -33,6 +33,107 @@ function runCli(home, origin, args, input = '') {
   return run;
 }
 
+test('login help is shared by members and managers and never starts sign-in', async (t) => {
+  const home = profile(t);
+  const { stdout } = await runCli(home, '', ['--help']);
+  assert.match(stdout.split('Join a Family Group')[0], /agy-family login\s+.*optional/i);
+  assert.doesNotMatch(stdout, /agy-family master login/);
+  for (const args of [['login', '--help'], ['master', 'login', '-h']]) {
+    const help = await runCli(home, '', args);
+    assert.match(help.stdout, /agy-family login/);
+  }
+});
+
+test('login and the original manager alias use the same local sign-in without binding a board',
+  { skip: process.platform === 'win32' }, async (t) => {
+    const home = profile(t);
+    const agy = join(home, 'agy');
+    const log = join(home, 'calls');
+    writeFileSync(agy, `#!/bin/sh
+echo "$*" >> "${log}"
+case "$*" in
+  --version) echo 1.5.31 ;;
+  login) test "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = 1 && touch "$HOME/signed-in" ;;
+  "login --status")
+    if [ ! -f "$HOME/signed-in" ]; then echo 'Error: not signed in' >&2; exit 1; fi
+    if [ "$HOME" = "${home}" ]; then echo 'Signed in as personal@example.test (Google OAuth).'; exit 0; fi
+    echo 'Signed in as member@example.test (Google OAuth).' ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o755 });
+    for (const args of [['login'], ['master', 'login']]) {
+      const { stdout } = await runNode(process.execPath, [cli, ...args], {
+        env: { HOME: home, AGY_BIN: agy, PATH: '/usr/bin:/bin' },
+      });
+      assert.match(stdout, /me\*\*\*@example\.test/);
+      assert.doesNotMatch(stdout, /member@example\.test/);
+    }
+    const calls = readFileSync(log, 'utf8').trim().split('\n');
+    assert.equal(calls.filter(line => line === 'login').length, 2);
+    assert.equal(existsSync(join(home, 'signed-in')), false);
+    for (const name of ['master.json', 'client.json', 'host.json', 'active-account.json']) {
+      assert.equal(existsSync(join(clientConfigDir(home), name)), false);
+    }
+    const local = (...args) => runNode(process.execPath, [cli, ...args], {
+      env: { HOME: home, AGY_BIN: agy, PATH: '/usr/bin:/bin' },
+    });
+    writeFileSync(join(home, 'signed-in'), 'default');
+    await local('master', 'bind', '--yes', '--no-hook');
+    const master = JSON.parse(readFileSync(join(clientConfigDir(home), 'master.json'), 'utf8'));
+    assert.equal(master.emailHash, hashEmailSha256('member@example.test'));
+    assert.match((await local('master','status','--no-probe')).stdout, /Independent.*me\*\*\*@example.test/);
+    await local('master','unlink');
+    assert.match((await local('login','--status')).stdout, /No independent/);
+    assert.ok(existsSync(join(home,'signed-in')));
+    rmSync(join(home, 'signed-in'));
+    assert.match((await local('master', 'status')).stdout, /Official agy.*no-cli-login.*agy-family login/);
+    assert.equal(existsSync(join(home, 'signed-in')), false);
+  });
+
+test('multiple saved quota accounts require an explicit binding or logout target', {
+  skip: process.platform === 'win32',
+}, async t => {
+  const home = profile(t);
+  const agy = join(home, 'agy');
+  const selected = join(home, 'selected');
+  writeFileSync(agy, `#!/bin/sh
+case "$*" in
+  --version) echo 1.5.30 ;;
+  login) test "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = 1 && cp "${selected}" "$HOME/identity" ;;
+  "login --status")
+    if [ ! -f "$HOME/identity" ]; then echo 'Error: not signed in' >&2; exit 1; fi
+    echo "Signed in as $(cat "$HOME/identity") (Google OAuth)." ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o755 });
+  const local = (...args) => runNode(process.execPath, [cli, ...args], {
+    env: { HOME: home, AGY_BIN: agy, PATH: '/usr/bin:/bin' },
+  });
+  for (const email of ['owner@example.test', 'member@example.test']) {
+    writeFileSync(selected, email);
+    await local('login');
+  }
+  const states = (await local('login', '--status')).stdout;
+  assert.match(states, /ow\*\*\*@example.test · verified/);
+  assert.match(states, /me\*\*\*@example.test · verified/);
+  assert.doesNotMatch(states, /owner@|member@/);
+  await assert.rejects(local('master', 'bind', '--yes', '--no-hook'), /Multiple quota sign-ins/);
+  await assert.rejects(local('logout'), /Multiple sign-ins/);
+  await local('logout', '--email', 'MEMBER@example.test');
+  const remaining = (await local('master', 'status')).stdout;
+  assert.match(remaining, /Independent.*ow\*\*\*@example.test · verified/);
+  assert.doesNotMatch(remaining, /me\*\*\*|no-cli-login/);
+  await local('logout', '--all');
+  assert.equal(existsSync(join(clientConfigDir(home), 'quota-profiles')), false);
+  assert.match((await local('login', '--status')).stdout, /No independent/);
+  writeFileSync(join(home, 'identity'), 'personal@example.test');
+  await local('login');
+  await local('uninstall');
+  assert.equal(existsSync(join(clientConfigDir(home), 'quota-profiles')), false);
+  assert.equal(existsSync(join(clientConfigDir(home), 'quota-profiles.lock.db')), false);
+  assert.equal(readFileSync(join(home, 'identity'), 'utf8'), 'personal@example.test');
+});
+
 // This local server records only fixture requests. All boards share an origin but
 // have different base paths, including one that differs only in path case.
 test('CLI credentials follow the complete selected board URL and explicit keys work', async (t) => {
@@ -354,13 +455,24 @@ test('CLI and hook confirm binding before first hosted sync, preserve native cov
     assert.equal(usage[0].body.odometer.dbFiles, 1);
     assert.equal(usage[0].body.odometer.allTimeSteps, 1);
     assert.equal(typeof usage[0].body.usageThroughAt, 'number');
-    if (!hook) assert.match(out.stdout, /Skipped 1 unverified hosted DB\(s\) \(orca\)/);
+    if (!hook) {
+      assert.match(out.stdout, /Skipped 1 unverified hosted DB\(s\) \(orca\)/);
+      assert.match(out.stdout, /trust-hosted on/);
+    }
 
     // Subsequent syncs on an already-bound client do not waste an extra /api/auth/me round-trip.
+    // Turning trust-hosted on explicitly opts Orca in; turning it off excludes Orca again; --trust-hosted works one-shot.
     available = false;
     requests.length = 0;
-    await runCli(home, origin, ['sync', '--no-probe']);
-    assert.deepEqual(requests.map((r) => r.path), ['/api/sync']);
+    await runCli(home, origin, ['trust-hosted', 'on']);
+    await runCli(home, origin, ['sync', '--no-probe', '--full']);
+    await runCli(home, origin, ['trust-hosted', 'off']);
+    await runCli(home, origin, ['sync', '--no-probe', '--full']);
+    await runCli(home, origin, ['sync', '--no-probe', '--full', '--trust-hosted']);
+    assert.deepEqual(requests.map((r) => r.path), ['/api/sync', '/api/sync', '/api/sync']);
+    assert.deepEqual(requests[0].body.buckets.map((b) => b.source).sort(), ['desktop', 'orca']);
+    assert.deepEqual(requests[1].body.buckets.map((b) => b.source), ['desktop']);
+    assert.deepEqual(requests[2].body.buckets.map((b) => b.source).sort(), ['desktop', 'orca']);
     available = true;
   }
   for (const hook of [false, true]) {
@@ -519,6 +631,58 @@ test('saved usage stays scoped to the original binding, member and device', asyn
       assert.deepEqual(sent, [bucket]);
     }
   }
+});
+
+test('bound upgrade excludes old Orca retries and replay floors while preserving partial native ACKs', async t => {
+  for (const legacy of [false, true]) {
+    const home = profile(t);
+    const dir = clientConfigDir(home);
+    const hash = hashEmailSha256('fixture@family.test');
+    const cfg = { url: 'https://board.test', token: 'fixture', syncScope: 'scope', memberId: 'one', joinedAt: 1, expectedEmailHash: hash };
+    const hourMs = Date.now();
+    const account = { status: 'verified', emailHash: hash };
+    const buckets = ['orca', 'cli', 'desktop'].map(source => ({ hourMs, source, model: 'fixture', inputTokens: 101, steps: 1 }));
+    const scope = JSON.stringify(['scope', 'one', 'device', hash]);
+    const save = (name, value) => writeFileSync(join(dir, name + '.json'), JSON.stringify(value));
+    const payload = { deviceId: 'device', account, buckets: [] };
+    if (legacy) {
+      save('last-payload', { ...payload, syncedAt: 5, buckets });
+      save('last-result', { blockedByMinVersion: true, versionBlockedAt: 6 });
+    } else {
+      save('pending-buckets', { scope, buckets });
+    }
+    save('replay-totals', { scope, buckets: { [`${hourMs}|orca|fixture`]: { bucket: buckets[0], rows: null } } });
+    for (const expected of [['cli', 'desktop'], ['desktop'], []]) {
+      await pushClientSync({ home, cfg, payload, nextSyncedHashes: {}, fetchFn: async (_, opts) => {
+        assert.deepEqual(JSON.parse(opts.body).buckets.map(b => b.source), expected);
+        return Response.json({ ok: true, acceptedBuckets: expected.length ? 1 : 0, acceptedBucketIndexes: expected.length ? [0] : [] });
+      } });
+    }
+    const replay = JSON.parse(readFileSync(join(dir, 'replay-totals.json'), 'utf8'));
+    assert.deepEqual(Object.keys(replay.buckets).sort(), [`${hourMs}|cli|fixture`, `${hourMs}|desktop|fixture`]);
+  }
+
+  // With trustHostedSources explicitly enabled, Orca retries ARE preserved for single-account opt-in devices.
+  const optInHome = profile(t);
+  const optInDir = clientConfigDir(optInHome);
+  const hash = hashEmailSha256('fixture@family.test');
+  const hourMs = Date.now();
+  const optInCfg = { url: 'https://board.test', token: 'fixture', syncScope: 'scope', memberId: 'one', joinedAt: 1, expectedEmailHash: hash, trustHostedSources: true };
+  const scope = JSON.stringify(['scope', 'one', 'device', hash]);
+  const orcaBucket = { hourMs, source: 'orca', model: 'fixture', inputTokens: 101, steps: 1 };
+  writeFileSync(join(optInDir, 'pending-buckets.json'), JSON.stringify({ scope, buckets: [orcaBucket] }));
+  let sentSources = [];
+  await pushClientSync({
+    home: optInHome,
+    cfg: optInCfg,
+    payload: { deviceId: 'device', account: { status: 'verified', emailHash: hash }, buckets: [] },
+    nextSyncedHashes: {},
+    fetchFn: async (_, opts) => {
+      sentSources = JSON.parse(opts.body).buckets.map((b) => b.source);
+      return Response.json({ ok: true, acceptedBuckets: 1, acceptedBucketIndexes: [0] });
+    },
+  });
+  assert.deepEqual(sentSources, ['orca'], 'explicit trustHostedSources=true preserves pending Orca retries');
 });
 
 test('legacy unbound hosted usage cannot replay after binding to the same active email', async t => {
@@ -945,3 +1109,450 @@ test('clearing usage_since to null backfills historical buckets on normal delta 
   sum = Number((await server.db.get('SELECT SUM(input_tokens) AS n FROM usage_buckets WHERE member_id = ?', [created.member.id]))?.n || 0);
   assert.equal(sum, 750, 'clearing usage_since backfills 600 + 150 = 750 without --full or mismatch zero-out');
 });
+
+test('v0.7.11 audit #1: pushClientSync handles !canReplay (unknown account) cleanly without crashing, poisoning pending-buckets.json, or corrupting synced-hashes/expired-buckets', async (t) => {
+  const { pushClientSync, readJsonSafe, clientConfigDir } = await import('../packages/cli/src/client-state.mjs');
+  const { bucketKey, bucketFingerprint, hashEmailSha256 } = await import('../packages/core/src/index.mjs');
+  const home = mkdtempSync(join(tmpdir(), 'agf-audit1-replay-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const dir = clientConfigDir(home);
+  mkdirSync(dir, { recursive: true });
+
+  const boundHash = hashEmailSha256('bound@example.test');
+  const cfg = { url: 'https://audit1.test', token: 'tok_a1', memberId: 'mem_a1', expectedEmailHash: boundHash };
+  const now = Date.now();
+  const h = Math.floor(now / 3_600_000) * 3_600_000;
+  const b1 = { hourMs: h, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 1000, outputTokens: 200, cacheReadTokens: 0, thinkingTokens: 0, steps: 1, estUsd: 0.01 };
+  const b2 = { hourMs: h - 3_600_000, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 2000, outputTokens: 300, cacheReadTokens: 0, thinkingTokens: 0, steps: 2, estUsd: 0.02 };
+
+  // 1. Unknown account (`!canReplay`) with pending.size === 0 and 2 fresh buckets: must NOT throw TypeError,
+  //    must NOT write unverified buckets into pending-buckets.json, and must NOT drop usageThroughAt.
+  let seenBody = null;
+  const res = await pushClientSync({
+    cfg,
+    home,
+    payload: {
+      deviceId: 'dev_a1',
+      syncedAt: now,
+      usageThroughAt: now,
+      lookbackDays: 31,
+      account: { status: 'unknown', emailHash: null },
+      buckets: [b1, b2],
+    },
+    nextSyncedHashes: { [bucketKey(b1)]: bucketFingerprint(b1), [bucketKey(b2)]: bucketFingerprint(b2) },
+    attributedHashes: { [bucketKey(b1)]: bucketFingerprint(b1), [bucketKey(b2)]: bucketFingerprint(b2) },
+    scan: null,
+    fetchFn: async (_url, init) => {
+      seenBody = JSON.parse(init.body);
+      return new Response(
+        JSON.stringify({ ok: true, acceptedBuckets: 1, acceptedBucketIndexes: [0], syncedAt: now }),
+        { status: 200 },
+      );
+    },
+  });
+  assert.equal(res.acceptedBuckets, 1);
+  assert.equal(seenBody.usageThroughAt, now, 'without prior verified pending buckets, !canReplay must not force deferred');
+  assert.equal(readJsonSafe(join(dir, 'pending-buckets.json')), null, 'unverified buckets must NOT be checkpointed into pending-buckets.json');
+  const savedHashes = readJsonSafe(join(dir, 'synced-hashes.json')) || {};
+  assert.ok(savedHashes[bucketKey(b1)], 'accepted b1 is recorded');
+  assert.equal(savedHashes[bucketKey(b2)], undefined, 'unaccepted b2 must NOT be falsely marked synced in synced-hashes.json');
+
+  // 2. Terminal expired bucket under !canReplay stores the actual bucket (never null/undefined) in expired-buckets.json
+  const ancient = { ...b1, hourMs: now - 500 * 86_400_000 };
+  await pushClientSync({
+    cfg,
+    home,
+    payload: {
+      deviceId: 'dev_a1',
+      syncedAt: now,
+      lookbackDays: 31,
+      account: { status: 'unknown', emailHash: null },
+      buckets: [ancient],
+    },
+    nextSyncedHashes: { [bucketKey(ancient)]: bucketFingerprint(ancient) },
+    attributedHashes: {},
+    scan: null,
+    fetchFn: async () => new Response(JSON.stringify({ ok: true, acceptedBuckets: 0, acceptedBucketIndexes: [], syncedAt: now }), { status: 200 }),
+  });
+  const expiredSaved = readJsonSafe(join(dir, 'expired-buckets.json'));
+  assert.equal(expiredSaved.buckets.length, 1);
+  assert.equal(expiredSaved.buckets[0].hourMs, ancient.hourMs, 'expired archive must store valid bucket object, never null');
+
+  // 3. When a prior verified failure left a non-retained basis in replay-totals.json & pending-buckets.json,
+  //    a later !canReplay sync that ACKs the identical bucket MUST clean up bases[key] too (no 400-day orphan).
+  const b3 = { hourMs: h - 2 * 3_600_000, source: 'cli', model: 'Gemini 4 Neon', inputTokens: 3000, outputTokens: 400, cacheReadTokens: 0, thinkingTokens: 0, steps: 3, estUsd: 0.03 };
+  await assert.rejects(() =>
+    pushClientSync({
+      cfg,
+      home,
+      payload: {
+        deviceId: 'dev_a1',
+        syncedAt: now,
+        usageThroughAt: now,
+        lookbackDays: 31,
+        account: { status: 'verified', emailHash: boundHash },
+        buckets: [b3],
+      },
+      nextSyncedHashes: { [bucketKey(b3)]: bucketFingerprint(b3) },
+      attributedHashes: { [bucketKey(b3)]: bucketFingerprint(b3) },
+      scan: null,
+      fetchFn: async () => new Response('down', { status: 503 }),
+    }),
+  );
+  assert.ok(readJsonSafe(join(dir, 'replay-totals.json'))?.buckets?.[bucketKey(b3)], 'failed verified sync records replay basis');
+  const ackUnknown = await pushClientSync({
+    cfg,
+    home,
+    payload: {
+      deviceId: 'dev_a1',
+      syncedAt: now + 60_000,
+      usageThroughAt: now + 60_000,
+      lookbackDays: 31,
+      account: { status: 'unknown', emailHash: null },
+      buckets: [b3],
+    },
+    nextSyncedHashes: { [bucketKey(b3)]: bucketFingerprint(b3) },
+    attributedHashes: {},
+    scan: null,
+    fetchFn: async () => new Response(JSON.stringify({ ok: true, acceptedBuckets: 1, acceptedBucketIndexes: [0], syncedAt: now + 60_000 }), { status: 200 }),
+  });
+  assert.equal(ackUnknown.lowerBoundBucketCount, 0, 'ACK under !canReplay must clear non-retained replay-totals basis');
+  assert.equal(readJsonSafe(join(dir, 'replay-totals.json')), null, 'replay-totals.json must not be orphaned after identical pending ACK');
+});
+
+test(
+  'master refresh uses the managed binary and never reports a failed refresh as a fresh upload',
+  { skip: process.platform === 'win32' },
+  async (t) => {
+    const home = profile(t);
+    const dir = join(home, '.gemini', 'bin');
+    mkdirSync(dir, { recursive: true });
+    const agy = join(dir, 'agy');
+    const fake = (answer) =>
+      writeFileSync(
+        agy,
+        `#!/usr/bin/env node
+const args=process.argv.slice(2).join(' ');
+if (args==='--version') console.log('1.5.30');
+else if (args==='login --status') console.log('Signed in as master@example.test (Google OAuth).');
+else if (args==='usage --json') console.log(JSON.stringify(${JSON.stringify(answer)}));
+else process.exit(1);
+`,
+        { mode: 0o755 },
+      );
+    const server = await startNodeServer({ dbPath: ':memory:', port: 0, host: '127.0.0.1', adminKey: 'test' });
+    t.after(() => server.close());
+    const origin = 'http://127.0.0.1:' + server.port;
+    upsertHostEntry({ id: 'demo', url: origin, adminKey: 'test' }, { home });
+    const overview = () => adminApiRequest({ url: origin, adminKey: 'test', path: '/api/admin/overview' });
+    const exec = (...args) =>
+      runNode(process.execPath, ['--import', preload, cli, ...args], {
+        env: {
+          ...process.env,
+          HOME: home,
+          USERPROFILE: home,
+          AGY_TEST_PROFILE: home,
+          AGY_TEST_BOARD_ORIGIN: origin,
+          AGY_BIN: agy,
+        },
+      });
+    fake({
+      status: 'SUCCESS',
+      command: {
+        name: 'usage',
+        data: {
+          groups: [
+            {
+              buckets: [
+                { id: 'gemini-weekly', remaining_fraction: 0.73 },
+                { id: '3p-weekly', remaining_fraction: 0.42 },
+              ],
+            },
+          ],
+        },
+      },
+    });
+    await exec('master', 'bind', '--yes');
+    const first = (await overview()).masterSubscriptionQuota;
+    assert.equal(first.gemini.weeklyPct, 73);
+    assert.equal(first.thirdParty.weeklyPct, 42);
+    assert.equal(existsSync(join(clientConfigDir(home), 'family-quota-auth.json')), false);
+    const config = JSON.parse(readFileSync(join(clientConfigDir(home), 'master.json'), 'utf8'));
+    assert.equal(config.emailHash, hashEmailSha256('master@example.test'));
+    fake({ status: 'ERROR', message: 'SUBSCRIPTION_REQUIRED (#3501) raw-private-string' });
+    await assert.rejects(exec('master', 'sync', '--refresh'), (err) => {
+      assert.match(err.stderr, /subscription-required/);
+      assert.doesNotMatch(err.stdout + err.stderr, /raw-private-string|✓ Synced/);
+      return true;
+    });
+    assert.equal((await overview()).masterSubscriptionQuota.observedAt, first.observedAt);
+    const reuse = await exec('master', 'sync', '--no-probe');
+    assert.match(reuse.stdout, /cache/i);
+    assert.equal((await overview()).quotaRefresh.reason, 'subscription-required');
+    await adminApiRequest({
+      url: origin,
+      adminKey: 'test',
+      path: '/api/admin/master-quota/refresh',
+      method: 'POST',
+      body: { action: 'request' },
+    });
+    await exec('sync', '--no-probe');
+    assert.equal((await overview()).quotaRefresh.state, 'pending');
+    fake({ status: 'SUCCESS', groups: [{ buckets: [{ id: 'gemini-weekly', remaining_fraction: 0.58 }] }] });
+    await exec('sync');
+    const after = await overview();
+    assert.equal(after.quotaRefresh.state, 'captured');
+    assert.equal(after.masterSubscriptionQuota.gemini.weeklyPct, 58);
+    assert.equal(after.masterSubscriptionQuota.thirdParty.weeklyPct, 42);
+    assert.equal(after.masterSubscriptionQuota.windowObservedAt['3p-weekly'], first.windowObservedAt['3p-weekly']);
+  },
+);
+
+test(
+  'manager with a member seat reuses one query and uploads usage without stale quota on failure',
+  { skip: process.platform === 'win32' },
+  async (t) => {
+    const home = profile(t);
+    const dir = join(home, '.gemini', 'bin');
+    mkdirSync(dir, { recursive: true });
+    const email = 'shared@example.test';
+    const calls = join(home, 'calls.txt');
+    const agy = join(dir, 'agy');
+    writeFileSync(
+      agy,
+      `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2).join(' ');
+if (args === '--version') console.log('1.5.30');
+else if (args === 'login --status') console.log('Signed in as shared@example.test (Google OAuth).');
+else if (args === 'usage --json') {
+  fs.appendFileSync(${JSON.stringify(calls)}, 'query\\n');
+  console.log(JSON.stringify(fs.existsSync(${JSON.stringify(join(home, 'failed'))})
+    ? {status:'ERROR', message:'PERMISSION_DENIED'}
+    : {groups:[{buckets:[{id:'gemini-weekly', remaining_fraction:0.62}]}]}));
+} else process.exit(1);
+`,
+      { mode: 0o755 },
+    );
+    const server = await startNodeServer({ dbPath: ':memory:', port: 0, host: '127.0.0.1', adminKey: 'demo' });
+    t.after(() => server.close());
+    const origin = 'http://127.0.0.1:' + server.port;
+    upsertHostEntry({ id: 'demo', url: origin, adminKey: 'demo' }, { home });
+    const member = await adminApiRequest({
+      url: origin,
+      adminKey: 'demo',
+      path: '/api/admin/members',
+      method: 'POST',
+      body: { name: 'Manager', email, role: 'manager', usageSince: null },
+    });
+    await runCli(home, origin, ['join', member.inviteUri, '--no-hook']);
+    await runCli(home, origin, ['sync', '--refresh-quota']);
+    const memberStatus = await runCli(home, origin, ['master', 'status', '--no-probe']);
+    assert.match(memberStatus.stdout, /gemini-weekly.*62%.*agy-usage/);
+    assert.doesNotMatch(memberStatus.stdout, /shared@example\.test/);
+    await runCli(home, origin, ['master', 'bind', '--yes', '--no-hook']);
+    const readPayload = () => JSON.parse(readFileSync(join(clientConfigDir(home), 'last-payload.json'), 'utf8'));
+    assert.equal(existsSync(join(home, '.gemini', 'config', 'hooks.json')), false);
+    const count = () => readFileSync(calls, 'utf8').trim().split('\n').length;
+    const initial = count();
+    await runCli(home, origin, ['sync', '--refresh-quota']);
+    assert.equal(count(), initial + 1);
+    assert.equal(readPayload().subscriptionQuota.buckets['gemini-weekly'].remainingFraction, 0.62);
+    const before = readPayload().syncedAt;
+    writeFileSync(join(home, 'failed'), '');
+    await assert.rejects(runCli(home, origin, ['sync', '--refresh-quota']), (err) => {
+      assert.equal(err.code, 1);
+      assert.match(err.stderr, /forbidden/);
+      return true;
+    });
+    assert.equal(count(), initial + 2);
+    assert.ok(readPayload().syncedAt > before);
+    assert.equal(readPayload().subscriptionQuota, undefined);
+    const check = await runCli(home, origin, ['master', 'status']);
+    assert.match(check.stdout, /forbidden/);
+    assert.match(check.stdout, /gemini-weekly.*agy-usage/);
+    assert.match(check.stdout, /1\.5\.30/);
+  },
+);
+
+for (const independent of [false, true]) test(
+  independent
+    ? 'IDE Stop uses the saved manager profile through a real terminal while the personal account is busy'
+    : 'IDE Stop reaches the board through a real terminal and a managed agy with no login files',
+  { skip: process.platform === 'win32', timeout: 30_000 },
+  async (t) => {
+    const { handleStop, inspectAntigravityIntegration } = await import('../packages/cli/src/hook.mjs');
+    const { ingestActiveStatusLine, readRecentCliSession, listQuotaProfiles } = await import('../packages/core/src/index.mjs');
+    const { dirname } = await import('node:path');
+    const home = join(profile(t), 'IDE user');
+    const bin = join(home, '.gemini', 'bin');
+    mkdirSync(bin, { recursive: true });
+    const calls = join(home, 'calls.txt');
+    const email = 'manager@example.test';
+    const exe = join(bin, 'agy');
+    writeFileSync(
+      exe,
+      `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+const other = ${independent};
+const path = require('node:path');
+const saved = path.join(process.env.HOME, 'oauth-test');
+const isolated = process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE === '1' &&
+  process.env.HOME !== ${JSON.stringify(home)} && process.env.USERPROFILE === process.env.HOME &&
+  process.env.GEMINI_HOME === path.join(process.env.HOME, '.gemini');
+fs.appendFileSync(${JSON.stringify(calls)}, args[0] + '\\n');
+if (process.env.AGY_FAMILY_ADMIN_KEY) process.exit(10);
+if (args[0] === '--version') console.log('1.5.31');
+else if (args.join(' ') === 'login') {
+  if (!isolated) process.exit(14);
+  fs.writeFileSync(saved, 'manager@example.test');
+} else if (args.join(' ') === 'login --status') {
+  if (isolated && !fs.existsSync(saved)) { console.error('Error: not signed in'); process.exit(1); }
+  const email = isolated ? fs.readFileSync(saved, 'utf8') : other ? 'personal@example.test' : 'manager@example.test';
+  console.log('Signed in as ' + email + ' (Google OAuth).');
+}
+else if (args[0] === '--settings') {
+  if (other && (!isolated || !fs.existsSync(saved))) process.exit(15);
+  if (!process.stdin.isTTY || !process.stdout.isTTY || args.length !== 2) process.exit(11);
+  const { command } = JSON.parse(fs.readFileSync(args[1], 'utf8')).statusLine;
+  const quota = Object.fromEntries(['gemini-5h', 'gemini-weekly', '3p-5h', '3p-weekly']
+    .map((id, index) => [id, { remaining_fraction: [0.83, 0.73, 0.63, 0.53][index] }]));
+  const input = JSON.stringify({ email: 'manager@example.test', quota, plan_tier: 'Pro', transcript_path: 'private' });
+  require('node:child_process').execSync(command, { input });
+  setTimeout(() => process.exit(0), 3000);
+} else process.exit(12);
+`,
+      { mode: 0o755 },
+    );
+    const env = {
+      HOME: home,
+      PATH: dirname(process.execPath) + ':/usr/bin:/bin',
+      AGY_FAMILY_ADMIN_KEY: 'fixture-only',
+      LANG: 'en_US.UTF-8',
+    };
+    await runNode(process.execPath, [cli, 'master', 'bind', '--email', email], { env });
+    assert.equal(inspectAntigravityIntegration({ home }).hookEnabled, true);
+    if (independent) {
+      await runNode(process.execPath, [cli, 'login'], { env });
+      ingestActiveStatusLine({ email: 'personal@example.test', agent_state: 'working' }, { home });
+      writeFileSync(calls, '');
+    }
+    const server = await startNodeServer({ dbPath: ':memory:', port: 0, host: '127.0.0.1', adminKey: 'demo' });
+    t.after(() => server.close());
+    const url = 'http://127.0.0.1:' + server.port;
+    upsertHostEntry({ id: 'demo', url, adminKey: 'demo' }, { home });
+    let sync;
+    handleStop({
+      home,
+      cliPath: cli,
+      spawnFn(executable, args) {
+        sync = runNode(executable, args, { env, timeout: 20_000 });
+        return { unref() {} };
+      },
+    });
+    assert.ok(sync);
+    await sync;
+    const { masterSubscriptionQuota: q } = await adminApiRequest({
+      url,
+      adminKey: 'demo',
+      path: '/api/admin/overview',
+    });
+    assert.deepEqual(
+      [q.gemini.fiveHourPct, q.gemini.weeklyPct, q.thirdParty.fiveHourPct, q.thirdParty.weeklyPct],
+      [83, 73, 63, 53],
+    );
+    assert.equal(q.windowSource['3p-weekly'], independent ? 'agy-profile-statusline' : 'agy-family-statusline');
+    assert.equal(JSON.stringify(q).includes('private'), false);
+    if (independent) {
+      assert.equal(readRecentCliSession({ home }).emailHash, hashEmailSha256('personal@example.test'));
+      await runNode(process.execPath, [cli, 'master', 'sync', '--quiet', '--after-turn'], { env });
+      assert.equal(listQuotaProfiles({ home }).length, 1);
+    }
+    assert.deepEqual(readFileSync(calls, 'utf8').trim().split('\n'), ['--version', 'login', '--settings']);
+    await runNode(process.execPath, [cli, 'master', 'unlink'], { env });
+    assert.deepEqual(listQuotaProfiles({ home }), []);
+    assert.equal(inspectAntigravityIntegration({ home }).hookEnabled, false);
+  },
+);
+
+test('a linked manager can refresh the saved owner quota across CLI processes while the active account is personal',
+  { skip: process.platform === 'win32' }, async t => {
+    const home = profile(t);
+    const bin = join(home, '.gemini', 'bin');
+    mkdirSync(bin, { recursive: true });
+    const agy = join(bin, 'agy');
+    const active = join(home, 'identity');
+    const chosen = join(home, 'choose');
+    const readings = join(home, 'readings');
+    const owner = 'owner@example.test';
+    const personal = 'personal@example.test';
+    writeFileSync(active, owner);
+    writeFileSync(chosen, owner);
+    writeFileSync(agy, `#!/bin/sh
+case "$*" in
+  --version) echo 1.5.30 ;;
+  login)
+    test "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = 1 || exit 4
+    cp "${chosen}" "$HOME/identity" ;;
+  "login --status")
+    if [ ! -f "$HOME/identity" ]; then echo 'Error: not signed in' >&2; exit 1; fi
+    echo "Signed in as $(cat "$HOME/identity") (Google OAuth)." ;;
+  "usage --json")
+    if [ "$AGY_CLI_FORCE_FILE_TOKEN_STORAGE" = 1 ]; then value=0.23; else value=0.95; fi
+    echo "$value" >> "${readings}"
+    echo '{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":'$value'},{"id":"3p-weekly","remaining_fraction":0.76}]}]}' ;;
+  *) exit 9 ;;
+esac
+`, { mode: 0o755 });
+    const server = await startNodeServer({ dbPath: ':memory:', port: 0, host: '127.0.0.1', adminKey: 'fixture' });
+    t.after(() => server.close());
+    const url = 'http://127.0.0.1:' + server.port;
+    const admin = { url, adminKey: 'fixture' };
+    upsertHostEntry({ ...admin, id: 'manager' }, { home });
+    const seat = await adminApiRequest({
+      ...admin, path: '/api/admin/members', method: 'POST', body: { name: 'Owner', email: owner, role: 'manager' },
+    });
+    await joinFamilyBoard(seat.inviteUri, { home });
+    const exec = (...args) => runNode(process.execPath, [cli, ...args], {
+      env: { HOME: home, AGY_BIN: agy, PATH: '/usr/bin:/bin' },
+    });
+    await exec('master', 'bind', '--yes', '--no-hook');
+    writeFileSync(active, personal);
+    await exec('login');
+    assert.equal(readFileSync(active,'utf8'), personal);
+    const status = await exec('login', '--status');
+    assert.match(status.stdout, /ow\*\*\*@example.test/);
+    assert.doesNotMatch(status.stdout, /owner@example|personal@example/);
+    await runCli(home, url, ['sync', '--refresh-quota']);
+    const payload = JSON.parse(readFileSync(join(clientConfigDir(home), 'last-payload.json'), 'utf8'));
+    assert.equal(payload.account.status, 'mismatch');
+    assert.equal(payload.subscriptionQuota.emailHash, hashEmailSha256(owner));
+    assert.equal(payload.subscriptionQuota.buckets['gemini-weekly'].remainingFraction, 0.23);
+    assert.doesNotMatch(JSON.stringify(payload), /personal@example|owner@example|quota-profiles|session-[a-f0-9]{32}/);
+    const overview = () => adminApiRequest({ ...admin, path: '/api/admin/overview' });
+    const q = (await overview()).masterSubscriptionQuota;
+    assert.equal(q.gemini.weeklyPct, 23);
+    assert.equal(q.thirdParty.weeklyPct, 76);
+    assert.equal(q.windowSource['gemini-weekly'], 'agy-profile-usage');
+    const history = () => readFileSync(readings, 'utf8').trim().split('\n');
+    assert.deepEqual(history(), ['0.95', '0.23']);
+    await adminApiRequest({
+      ...admin, path: '/api/admin/master-quota/refresh', method: 'POST', body: { action: 'request' },
+    });
+    await runCli(home, url, ['sync']);
+    const refreshed = await overview();
+    assert.equal(refreshed.quotaRefresh.state, 'captured');
+    assert.equal(refreshed.masterSubscriptionQuota.windowSource['3p-weekly'], 'agy-profile-usage');
+    assert.ok(refreshed.masterSubscriptionQuota.observedAt > q.observedAt);
+    await runCli(home, url, ['sync']);
+    assert.deepEqual(history(), ['0.95', '0.23', '0.23']);
+    writeFileSync(chosen, personal);
+    await assert.rejects(exec('login'), /account-mismatch/);
+    await exec('master', 'sync');
+    await exec('logout');
+    assert.equal(readFileSync(active,'utf8'), personal);
+    await assert.rejects(exec('master','sync'), /account-mismatch/);
+    assert.equal((await overview()).masterSubscriptionQuota.gemini.weeklyPct, 23);
+    assert.deepEqual(history(), ['0.95', '0.23', '0.23', '0.23']);
+  });

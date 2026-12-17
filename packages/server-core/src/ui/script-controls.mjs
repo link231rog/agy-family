@@ -229,7 +229,7 @@ let minVerMenuOptions = [];
 let minVerFocusIdx = -1;
 
 function getMinVerServerLatest() {
-  return String(adminServerVersion || boardServerVersion || '0.7.10').replace(/^v/i, '').trim();
+  return String(adminServerVersion || boardServerVersion || '0.7.16').replace(/^v/i, '').trim();
 }
 
 function normalizeMinVerDraft(raw) {
@@ -1194,7 +1194,7 @@ document.getElementById('upgradeBody')?.addEventListener('click', async (e) => {
   }
   const triggerBtn = e.target.closest('#triggerServerUpgradeBtn');
   if (triggerBtn) {
-    const curVer = String(boardServerVersion || adminServerVersion || releaseCheckInfo?.currentVersion || '0.7.10').replace(/^v/i, '').trim();
+    const curVer = String(boardServerVersion || adminServerVersion || releaseCheckInfo?.currentVersion || '0.7.16').replace(/^v/i, '').trim();
     const ok = await showConfirmDialog({
       title: lang === 'zh' ? '触发云端更新部署' : 'Trigger Cloud Upgrade',
       message: lang === 'zh'
@@ -1227,19 +1227,20 @@ document.getElementById('upgradeBody')?.addEventListener('click', async (e) => {
   }
   if (e.target.closest('#jumpDeployHookBtn')) {
     closeUpgradeModal();
-    pendingAdminTab = 'rules';
-    document.getElementById('adminBtn')?.click();
-    setTimeout(() => {
-      if (hasAdminAuth()) {
-        const adv = document.getElementById('advancedRulesDetails');
-        if (adv) adv.open = true;
-        const inp = document.getElementById('setDeployHookUrl');
-        if (inp) {
-          inp.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          inp.focus();
-        }
-      }
-    }, 320);
+    const adminOverlayEl = document.getElementById('adminOverlay');
+    const adminContentEl = document.getElementById('adminContent');
+    const adminAlreadyReady =
+      hasAdminAuth() &&
+      Boolean(adminOverlayEl?.classList.contains('open')) &&
+      adminContentEl?.style.display !== 'none';
+    if (adminAlreadyReady) {
+      activateAdminTab('rules');
+      focusAdminTargetField('deployHook');
+    } else {
+      pendingAdminTab = 'rules';
+      pendingAdminFocus = 'deployHook';
+      document.getElementById('adminBtn')?.click();
+    }
   }
 });
 document.getElementById('clearDeployHookTokenBtn')?.addEventListener('click', () => {
@@ -1306,18 +1307,24 @@ document.getElementById('adminBtn').addEventListener('click', () => {
   }
 });
 document.getElementById('closeAdmin').addEventListener('click', () => {
+  pendingAdminTab = '';
+  pendingAdminFocus = '';
   closeMinClientVerMenu(false);
   document.getElementById('adminOverlay').classList.remove('open');
   syncModalScrollLock();
 });
 document.getElementById('adminOverlay').addEventListener('click', (e) => {
   if (e.target === e.currentTarget) {
+    pendingAdminTab = '';
+    pendingAdminFocus = '';
     closeMinClientVerMenu(false);
     document.getElementById('adminOverlay').classList.remove('open');
     syncModalScrollLock();
   }
 });
 document.getElementById('adminLockBtn').addEventListener('click', async () => {
+  pendingAdminTab = '';
+  pendingAdminFocus = '';
   adminKey = '';
   const wasCookieAdmin = isAdminSession;
   isAdminSession = false;
@@ -1442,9 +1449,6 @@ document.getElementById('saveSettingsBtn').addEventListener('click', async () =>
             .split(/[\\n,;，、]+/)
             .map((s) => s.trim())
             .filter(Boolean),
-          defaultDailyCapUsd: 0,
-          defaultWeeklyCapUsd: 0,
-          defaultCycleCapUsd: 0,
           warnPct: Number(document.getElementById('setWarnPct').value),
           offlineAlertHours: Number(document.getElementById('setOfflineHrs').value),
           syncIntervalSeconds: Number(document.getElementById('setSyncInterval').value),
